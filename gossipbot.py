@@ -2,19 +2,21 @@
 """gossipbot: a multi-user RSS bot for SimpleX Chat.
 
 HOW TO RUN (Termux):
-  1. apt install python3 python3-websocket
+  1. apt install python3 python3-websocket python3-pil
   2. Session 1: simplex-chat -p 5225     Session 2: python gossipbot.py
   3. The first run is a test (DRY_RUN): it only prints, nothing is sent or saved.
   4. Set DRY_RUN = False below, run again, then send /help to the bot.
 
 ASSUMPTIONS:
-  - Every chat (contact) has its own feeds.
+  - Every chat (contact) has its own feeds. Without python3-pil images are sent as links.
   - A new subscription sends the latest FIRST_ITEMS articles, then only new ones.
   - "Full article" is a simple text extraction, it does not work on every site.
   - Data stays in the rssbot_data folder, so earlier subscriptions are kept.
 """
 
+import base64
 import gzip
+import io
 import ipaddress
 import json
 import os
@@ -37,6 +39,12 @@ try:
 except ImportError:
     raise SystemExit("Missing package. Run: apt install python3-websocket")
 
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+    print("Pillow is not installed, images are sent as links. Run: apt install python3-pil")
+
 # ---------------- Settings ----------------
 DRY_RUN = True
 WS_URL = "ws://127.0.0.1:5225"
@@ -47,11 +55,13 @@ MAX_FEEDS_PER_CHAT = 100
 MAX_MESSAGE_CHARS = 4000
 MAX_PARTS = 15
 MAX_DOWNLOAD_BYTES = 5_000_000
+MAX_IMAGES = 4                 # pictures per article
+IMAGE_KEEP_SECONDS = 2 * 86400  # downloaded pictures are removed after this
 ALERT_WORDS = 5                # used when an article has no title
 # Command menu in the SimpleX app: 'label':/'command <parameter>'
 BOT_COMMANDS = ("'Help':/help,'Subscribe':/'sub <link> <name>','Unsubscribe':/'unsub <ID>',"
                 "'My feeds':/list,'Rename':/'rename <ID> <name>',"
-                "'Feeder options':/'feeder <ID> altid <on|off>',"
+                "'Feeder options':/'feeder <ID> <ogimages|altid> <on|off>',"
                 "'Import OPML':/import,'Export OPML':/export,'New chat':/new")
 # ------------------------------------------
 
@@ -61,7 +71,7 @@ HELP = """🤖 *gossipbot*
 /unsub <ID> - Unsubscribe
 /list - Subscriptions
 /rename <ID> <name> - Change the shown name
-/feeder <ID> altid on|off - Feeder options
+/feeder <ID> ogimages|altid on|off - Feeder options
 /import - How to import an OPML file
 /export - Save your feeds as OPML
 /new - One-time link for a new, separate chat
@@ -74,6 +84,7 @@ website and alert cannot be used together!
 To change it, send /sub again with the same link and rss, website or alert.
 
 *Feeder options*:
+ogimages: If the feed has no picture, use the preview picture of the website
 altid: Recognise articles by link and title (for feeds that repeat their IDs)"""
 
 IMPORT_HELP = "Send me an .opml file as an attachment to import your feeds."
@@ -123,6 +134,7 @@ class TextExtractor(HTMLParser):
         super().__init__()
         self.base_url = base_url
         self.link = None  # (url, index of the first text part)
+        self.images = []
         self.article = article
         self.parts = []
         self.skip = 0
@@ -138,6 +150,10 @@ class TextExtractor(HTMLParser):
             self.inside += 1
         if tag in self.BLOCKS or tag == "br":
             self.parts.append("\n")
+        source = attrs.get("data-src") or attrs.get("src")
+        if tag == "img" and source and not self.skip:
+            self.images.append(urljoin(self.base_url, source))
+
     def handle_endtag(self, tag):
         if tag == "a" and self.link:
             url, start = self.link
@@ -179,7 +195,7 @@ def html_to_text(html, article=False, base_url=""):
 
 
 def full_article(link):
-    """Returns the article text from the website."""
+    """Returns (text, picture_links) of the article on the website."""
     html = download(link).decode("utf-8", errors="replace")
     start, end = html.find("<article"), html.rfind("</article>")
     if start >= 0 and end > start:
@@ -188,7 +204,54 @@ def full_article(link):
     parser.feed(html)
     parser.close()
     lines = [line.strip() for line in "".join(parser.parts).splitlines()]
-    return "\n\n".join(line for line in lines if line)
+    images = [url for url in dict.fromkeys(parser.images) if url.startswith("http")]
+    return "\n\n".join(line for line in lines if line), images[:MAX_IMAGES]
+
+
+def feed_images(item):
+    """Picture links found in the feed item itself."""
+    parser = TextExtractor(False, item["link"])
+    parser.feed(item["body"])
+    parser.close()
+    unique = dict.fromkeys(parser.images + item["media"])
+    return [url for url in unique if url.startswith("http")][:MAX_IMAGES]
+
+
+def prepare_image(url):
+    """Downloads a picture. Returns (file_path, preview) or None if it cannot be used."""
+    if Image is None:
+        return None
+    try:
+        picture = Image.open(io.BytesIO(download(url)))
+        if min(picture.size) < 64:  # tracking pixels and icons
+            return None
+        picture = picture.convert("RGB")
+        folder = os.path.join(DATA_DIR, "img")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"{time.time_ns()}.jpg")
+        picture.thumbnail((1024, 1024))
+        picture.save(path, "JPEG", quality=70)
+        small = picture.copy()
+        for size, quality in ((256, 60), (192, 45), (128, 35)):
+            small.thumbnail((size, size))
+            buffer = io.BytesIO()
+            small.save(buffer, "JPEG", quality=quality)
+            if len(buffer.getvalue()) < 9000:
+                break
+        return path, "data:image/jpg;base64," + base64.b64encode(buffer.getvalue()).decode()
+    except Exception as error:  # Pillow raises many different error types
+        print(f"Image failed ({url}): {error}")
+        return None
+
+
+def remove_old_images():
+    folder = os.path.join(DATA_DIR, "img")
+    if not os.path.isdir(folder):
+        return
+    for name in os.listdir(folder):
+        path = os.path.join(folder, name)
+        if name.endswith(".jpg") and time.time() - os.path.getmtime(path) > IMAGE_KEEP_SECONDS:
+            os.remove(path)
 
 
 def local(element):
@@ -216,9 +279,13 @@ def parse_feed(data, base_url):
     for node in root.iter():
         if local(node) not in ("item", "entry"):
             continue
-        fields, link = {}, ""
+        fields, link, media = {}, "", []
         for child in node.iter():
             name = local(child)
+            kind = child.get("type", "") + child.get("medium", "")
+            if name == "thumbnail" or (name in ("enclosure", "content") and "image" in kind):
+                if child.get("url"):
+                    media.append(urljoin(base_url, child.get("url")))
             if name == "link":
                 if child.get("rel", "alternate") == "alternate":
                     link = link or child.get("href") or (child.text or "").strip()
@@ -230,7 +297,7 @@ def parse_feed(data, base_url):
             continue
         body = fields.get("encoded") or fields.get("description") or fields.get("content") or fields.get("summary", "")
         date = parse_date(fields.get("pubDate") or fields.get("published") or fields.get("updated") or fields.get("date", ""))
-        items.append({"guid": guid, "title": fields.get("title", ""), "link": link, "body": body, "date": date})
+        items.append({"guid": guid, "title": fields.get("title", ""), "link": link, "body": body, "date": date, "media": media})
     items.reverse()
     items.sort(key=lambda i: i["date"] or datetime.min.replace(tzinfo=timezone.utc))
     return feed_title.strip(), items
@@ -291,7 +358,7 @@ def add_feed(db, chat, url, title=None, mode=""):
 
 
 FEEDER_NS = "https://nononsenseapps.com/feeder"
-FEEDER_OPTIONS = {"altid": "alternateId"}
+FEEDER_OPTIONS = {"ogimages": "fetchOgImages", "altid": "alternateId"}
 
 
 def settings(feed):
@@ -307,6 +374,21 @@ def item_keys(feed, item):
     if settings(feed)["attrs"].get("alternateId") == "true":
         return [item["link"] + "\n" + item["title"]]
     return [item["guid"]]
+
+
+def og_image(link):
+    """Returns the preview picture of a web page, or None."""
+    class Meta(HTMLParser):
+        image = None
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == "meta" and attrs.get("property") == "og:image" and attrs.get("content"):
+                self.image = self.image or urljoin(link, attrs["content"])
+
+    parser = Meta()
+    parser.feed(download(link).decode("utf-8", errors="replace"))
+    return parser.image
 
 
 # ---------------- OPML ----------------
@@ -633,16 +715,29 @@ def send_article(sx, db, feed, item):
         sx.send(feed["chat"], "\n".join(lines))
         return
 
+    urls = feed_images(item)
     # like Feeder: fullTextByDefault shows the website article, otherwise the feed content
     if feed["mode"] == "full" and item["link"] and "youtube.com" not in item["link"]:
         try:
-            full_text = full_article(item["link"])
+            full_text, page_images = full_article(item["link"])
             if full_text:
-                text = full_text
+                text, urls = full_text, page_images or urls
         except (ValueError, OSError) as error:
             print(f"Full article failed ({item['link']}): {error}")
+    pictures, image_links = [], []
+    if not urls and item["link"] and settings(feed)["attrs"].get("fetchOgImages") == "true":
+        try:
+            urls = [url for url in [og_image(item["link"])] if url]
+        except (ValueError, OSError) as error:
+            print(f"og:image failed ({item['link']}): {error}")
+    for url in urls:
+        picture = None if DRY_RUN else prepare_image(url)
+        if picture:
+            pictures.append(picture)
+        else:
+            image_links.append(f"Image: {url}")
     lines += [f"Feed from: {feed['title']}", f"Date: **{date}**", f"Link: {item['link']}", ""]
-    message = "\n".join(lines) + "\n" + text
+    message = "\n".join(lines) + "\n" + "\n\n".join([text] + image_links)
     parts = split_text(message.strip())
     if len(parts) > MAX_PARTS:
         parts = parts[:MAX_PARTS]
@@ -653,6 +748,8 @@ def send_article(sx, db, feed, item):
             part += f"\n{index + 1}/{len(parts)}"
         sent_id = sx.send(feed["chat"], part, quoted=first_id)
         first_id = first_id or sent_id
+    for path, preview in pictures:
+        sx.send(feed["chat"], file_path=path, quoted=first_id, preview=preview)
 
 
 def check_one_feed(sx, db, chats):
@@ -718,6 +815,8 @@ def main():
                     setup_address(sx)
             if time.time() - last_chat_check >= 30:
                 chats = sx.ready_chats()
+                if not DRY_RUN:
+                    remove_old_images()
                 last_chat_check = time.time()
             event = sx.next_event()
             if event:
