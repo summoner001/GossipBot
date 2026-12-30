@@ -62,7 +62,10 @@ ALERT_WORDS = 5                # used when an article has no title
 # Command menu in the SimpleX app: 'label':/'command <parameter>'
 BOT_COMMANDS = ("'Help':/help,'Subscribe':/'sub <link> <name>','Unsubscribe':/'unsub <ID>',"
                 "'My feeds':/list,'Rename':/'rename <ID> <name>',"
-                "'Whitelist':/'whitelist <ID> <keywords>','Blacklist':/'blacklist <ID> <keywords>',"
+                "'Global whitelist':/'whitelist <keywords>',"
+                "'Global blacklist':/'blacklist <keywords>',"
+                "'Feed whitelist':/'whitelist <ID> <keywords>',"
+                "'Feed blacklist':/'blacklist <ID> <keywords>',"
                 "'Feeder options':/'feeder <ID> <ogimages|altid> <on|off>',"
                 "'Import OPML':/import,'Export OPML':/export,'New chat':/new")
 # ------------------------------------------
@@ -391,7 +394,17 @@ def settings(feed):
 
 def keyword_list(value):
     """Returns normalized comma-separated keywords."""
-    return [word.strip().casefold() for word in (value or "").split(",") if word.strip()]
+    words = []
+    for word in (value or "").split(","):
+        normalized = word.strip().casefold()
+        if normalized and normalized not in words:
+            words.append(normalized)
+    return words
+
+
+def normalize_keywords(value):
+    """Returns a display-friendly, deduplicated comma-separated keyword list."""
+    return ", ".join(keyword_list(value))
 
 
 def global_keyword_settings(db, chat):
@@ -406,7 +419,7 @@ def set_global_keyword_setting(db, chat, key, value):
     db.execute(
         "INSERT INTO bot_settings(chat, key, value) VALUES(?,?,?) "
         "ON CONFLICT(chat, key) DO UPDATE SET value=excluded.value",
-        (chat, key, value),
+        (chat, key, normalize_keywords(value)),
     )
 
 
@@ -473,11 +486,13 @@ def import_opml(db, chat, data):
     body = root.find("body")
     if body is None:
         raise ValueError("This is not an OPML file.")
+    imported_settings = []
     for node in root.iter():
         name = local(node)
         if name in ("WhitelistSetting", "BlacklistSetting"):
             value = node.get("value", node.get("keywords", node.text or ""))
             set_global_keyword_setting(db, chat, name, value)
+            imported_settings.append(name)
     added = updated = skipped = 0
     conflicts = []
 
@@ -492,7 +507,7 @@ def import_opml(db, chat, data):
             attrs = {}
             for key, value in outline.attrib.items():
                 local_name = key.split("}", 1)[1] if "}" in key else key.split(":", 1)[-1]
-                attrs[local_name] = value
+                attrs[local_name] = normalize_keywords(value) if local_name in KEYWORD_ATTRS + ("BlackistKeywords",) else value
             stored = json.dumps({"attrs": attrs, "folder": " / ".join(path)})
             full = attrs.get("fullTextByDefault") == "true"
             mode = outline.get("gossipMode") or ("full" if full else "")
@@ -522,6 +537,8 @@ def import_opml(db, chat, data):
     walk(body, [])
     answer = (f"Import done: {added} new, {updated} updated, {skipped} skipped. "
               "Articles will arrive gradually.")
+    if imported_settings:
+        answer += "\nGlobal keyword settings imported: " + ", ".join(imported_settings) + "."
     if conflicts:
         answer += "\n\nBoth website and alert are set for these feeds. They are paused; choose one:"
         for name, url in conflicts:
@@ -532,13 +549,19 @@ def import_opml(db, chat, data):
 def export_opml(db, chat):
     folders = {}
     for feed in db.execute("SELECT * FROM feeds WHERE chat=? ORDER BY id", (chat,)):
-        data = settings(feed)
-        attrs = dict(data["attrs"])
-        attrs["fullTextByDefault"] = "true" if feed["mode"] in ("full", "choose") else "false"
-        line = "<outline " + " ".join(
-            f"{'GossipBot' if key in KEYWORD_ATTRS or key == 'BlackistKeywords' else 'feeder'}:"
-            f"{key}={quoteattr(value)}" for key, value in attrs.items()
-        )
+        try:
+            data = settings(feed)
+            attrs = dict(data["attrs"])
+            attrs["fullTextByDefault"] = "true" if feed["mode"] in ("full", "choose") else "false"
+            for key in KEYWORD_ATTRS + ("BlackistKeywords",):
+                if attrs.get(key):
+                    attrs[key] = normalize_keywords(attrs[key])
+            line = "<outline " + " ".join(
+                f"{'GossipBot' if key in KEYWORD_ATTRS or key == 'BlackistKeywords' else 'feeder'}:"
+                f"{key}={quoteattr(value)}" for key, value in attrs.items()
+            )
+        except (json.JSONDecodeError, TypeError, ValueError) as error:
+            raise ValueError(f"Invalid saved settings for feed {feed['id']}: {error}") from error
         line += (f' gossipMode={quoteattr("alert" if feed["mode"] == "choose" else feed["mode"])} type="rss" title={quoteattr(feed["title"])} '
                  f'text={quoteattr(feed["title"])} xmlUrl={quoteattr(feed["url"])}/>')
         folders.setdefault(data["folder"], []).append(line)
@@ -669,24 +692,22 @@ def own_feed(db, chat, text):
 
 def list_feeds(db, chat):
     rows = db.execute("SELECT * FROM feeds WHERE chat=? ORDER BY id", (chat,)).fetchall()
-    if not rows:
-        return "You have no subscriptions yet. /help"
     global_settings = global_keyword_settings(db, chat)
-    lines = []
+    lines = [] if rows else ["You have no subscriptions yet."]
     for row in rows:
         shown = "website" if row["mode"] == "full" else row["mode"]
         mode = f" [{shown}]" if shown else ""
         attrs = settings(row)["attrs"]
         if attrs.get("WhitelistKeywords"):
-            mode += " [whitelist]"
+            mode += f" [whitelist: {normalize_keywords(attrs['WhitelistKeywords'])}]"
         if attrs.get("BlacklistKeywords") or attrs.get("BlackistKeywords"):
-            mode += " [blacklist]"
+            mode += f" [blacklist: {normalize_keywords(attrs.get('BlacklistKeywords') or attrs.get('BlackistKeywords'))}]"
         error = " Error: " + row["error"] if row["error"] else ""
         lines.append(f"{row['id']} – {row['title']}{mode}{error}")
     if global_settings.get("WhitelistSetting"):
-        lines.append(f"Global whitelist: {global_settings['WhitelistSetting']}")
+        lines.append(f"Global whitelist: {normalize_keywords(global_settings['WhitelistSetting'])}")
     if global_settings.get("BlacklistSetting"):
-        lines.append(f"Global blacklist: {global_settings['BlacklistSetting']}")
+        lines.append(f"Global blacklist: {normalize_keywords(global_settings['BlacklistSetting'])}")
     return "\n".join(lines)
 
 
@@ -698,7 +719,7 @@ def read_mode(word):
 
 def set_feed_keywords(feed, attr, value):
     data = settings(feed)
-    data["attrs"][attr] = value
+    data["attrs"][attr] = normalize_keywords(value)
     return json.dumps(data)
 
 
@@ -714,7 +735,8 @@ def handle_command(sx, db, chat, text):
             if len(args) == 2 and mode is None:
                 raise ValueError("Use /sub <ID> [rss|website|alert].")
             db.execute("UPDATE feeds SET mode=? WHERE id=?", (mode, feed["id"]))
-            answer = f"Feed mode updated for {feed['title']}."
+            mode_name = "RSS" if not mode else "website" if mode == "full" else "alert"
+            answer = f"Feed mode updated to {mode_name} for {feed['title']}."
             db.commit()
             sx.reply(chat, answer)
             return
@@ -748,6 +770,8 @@ def handle_command(sx, db, chat, text):
         feed = own_feed(db, chat, args[0])
         db.execute("UPDATE feeds SET title=? WHERE id=?", (" ".join(args[1:]), feed["id"]))
         answer = "Renamed."
+    elif command in ("/whitelist", "/blacklist") and not args:
+        raise ValueError(f"Use {command} [ID] \"keywords\" or {command} [ID] remove.")
     elif command in ("/whitelist", "/blacklist") and args:
         attr = "WhitelistKeywords" if command == "/whitelist" else "BlacklistKeywords"
         key = "WhitelistSetting" if command == "/whitelist" else "BlacklistSetting"
