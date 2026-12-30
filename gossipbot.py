@@ -15,6 +15,7 @@ ASSUMPTIONS:
 """
 
 import base64
+
 import gzip
 import io
 import ipaddress
@@ -53,6 +54,8 @@ DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rssbot_data
 FIRST_ITEMS = 2
 FEED_CHECK_SECONDS = 900
 MAX_FEEDS_PER_CHAT = 100
+MAX_SEEN_PER_FEED = 1
+MAX_PENDING_PER_FEED = 100  # 0: keep pending articles until they are delivered
 MAX_MESSAGE_CHARS = 4000
 MAX_PARTS = 15
 MAX_DOWNLOAD_BYTES = 5_000_000
@@ -356,6 +359,9 @@ def open_database():
             chat INTEGER, url TEXT, title TEXT, folder INTEGER, full INTEGER DEFAULT 0,
             fresh INTEGER DEFAULT 1, next_check REAL DEFAULT 0, error TEXT, UNIQUE(chat, url));
         CREATE TABLE IF NOT EXISTS seen(feed INTEGER, guid TEXT, UNIQUE(feed, guid));
+        CREATE TABLE IF NOT EXISTS pending_articles(feed INTEGER, guid TEXT, item TEXT,
+            queued_at REAL DEFAULT 0, PRIMARY KEY(feed, guid));
+        CREATE TABLE IF NOT EXISTS pending_drops(feed INTEGER PRIMARY KEY, count INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS bot_settings(chat INTEGER, key TEXT, value TEXT,
             PRIMARY KEY(chat, key));
     """)
@@ -366,7 +372,97 @@ def open_database():
     if "opml" not in [row["name"] for row in db.execute("PRAGMA table_info(feeds)")]:
         db.execute("ALTER TABLE feeds ADD COLUMN opml TEXT DEFAULT ''")
         db.commit()
+    prune_seen_articles(db)
     return db
+
+
+def prune_seen_articles(db, feed_id=None):
+    """Keeps only the newest seen IDs for each feed."""
+    if not MAX_SEEN_PER_FEED:
+        return
+    feeds = [feed_id] if feed_id is not None else [
+        row["id"] for row in db.execute("SELECT id FROM feeds")
+    ]
+    for current_feed in feeds:
+        db.execute(
+            "DELETE FROM seen WHERE feed=? AND rowid NOT IN "
+            "(SELECT rowid FROM seen WHERE feed=? ORDER BY rowid DESC LIMIT ?)",
+            (current_feed, current_feed, MAX_SEEN_PER_FEED),
+        )
+
+
+def prune_pending_articles(db, feed_id):
+    """Drops oldest queued articles only when the pending limit is enabled."""
+    if not MAX_PENDING_PER_FEED:
+        return
+    excess = db.execute(
+        "SELECT COUNT(*) FROM pending_articles WHERE feed=?", (feed_id,)
+    ).fetchone()[0] - MAX_PENDING_PER_FEED
+    if excess <= 0:
+        return
+    old_rows = db.execute(
+        "SELECT rowid FROM pending_articles WHERE feed=? ORDER BY rowid LIMIT ?",
+        (feed_id, excess),
+    ).fetchall()
+    db.executemany(
+        "DELETE FROM pending_articles WHERE rowid=?",
+        [(row["rowid"],) for row in old_rows],
+    )
+    db.execute(
+        "INSERT INTO pending_drops(feed, count) VALUES(?, ?) "
+        "ON CONFLICT(feed) DO UPDATE SET count=count+?",
+        (feed_id, excess, excess),
+    )
+
+
+def queue_article(db, feed, item):
+    """Queues an article before sending, so failures can be retried after restart."""
+    key = item_keys(feed, item)[0]
+    if db.execute(
+        "SELECT 1 FROM seen WHERE feed=? AND guid=?", (feed["id"], key)
+    ).fetchone():
+        return False
+    db.execute(
+        "INSERT OR IGNORE INTO pending_articles(feed, guid, item, queued_at) "
+        "VALUES(?, ?, ?, ?)",
+        (feed["id"], key, json.dumps(item), time.time()),
+    )
+    prune_pending_articles(db, feed["id"])
+    db.commit()
+    return True
+
+
+def send_pending_article(sx, db):
+    """Sends at most one queued article. Pending rows remain if sending fails."""
+    pending = db.execute("""
+        SELECT p.rowid AS pending_rowid, p.feed, p.guid, p.item
+        FROM pending_articles AS p
+        JOIN feeds AS f ON f.id=p.feed
+        ORDER BY p.rowid LIMIT 1
+    """).fetchone()
+    if not pending:
+        return False
+    feed = db.execute("SELECT * FROM feeds WHERE id=?", (pending["feed"],)).fetchone()
+    item = json.loads(pending["item"])
+    drop_row = db.execute(
+        "SELECT count FROM pending_drops WHERE feed=?", (pending["feed"],)
+    ).fetchone()
+    if drop_row:
+        sx.send(
+            feed["chat"],
+            f"{drop_row['count']} older article(s) were skipped because "
+            f"MAX_PENDING_PER_FEED={MAX_PENDING_PER_FEED} was reached. "
+            "Increase this limit to avoid missing articles during an outage.",
+        )
+        db.execute("DELETE FROM pending_drops WHERE feed=?", (pending["feed"],))
+        db.commit()
+    send_article(sx, db, feed, item)
+    db.execute("DELETE FROM pending_articles WHERE rowid=?", (pending["pending_rowid"],))
+    db.execute("INSERT OR IGNORE INTO seen(feed, guid) VALUES(?, ?)",
+               (pending["feed"], pending["guid"]))
+    prune_seen_articles(db, pending["feed"])
+    db.commit()
+    return True
 
 
 def add_feed(db, chat, url, title=None, mode=""):
@@ -759,6 +855,8 @@ def handle_command(sx, db, chat, text):
     elif command == "/unsub" and len(args) == 1:
         if args[0].lower() == "all":
             db.execute("DELETE FROM seen WHERE feed IN (SELECT id FROM feeds WHERE chat=?)", (chat,))
+            db.execute("DELETE FROM pending_articles WHERE feed IN "
+                       "(SELECT id FROM feeds WHERE chat=?)", (chat,))
             db.execute("DELETE FROM feeds WHERE chat=?", (chat,))
             answer = ("Unsubscribed all feeds. Your feed list is empty. "
                       "Global white/blacklist keywords not deleted (only feed-specific ones). "
@@ -766,10 +864,13 @@ def handle_command(sx, db, chat, text):
         else:
             feed = own_feed(db, chat, args[0])
             db.execute("DELETE FROM seen WHERE feed=?", (feed["id"],))
+            db.execute("DELETE FROM pending_articles WHERE feed=?", (feed["id"],))
             db.execute("DELETE FROM feeds WHERE id=?", (feed["id"],))
             answer = f"Unsubscribed: {feed['title']}"
     elif command == "/clearall":
         db.execute("DELETE FROM seen WHERE feed IN (SELECT id FROM feeds WHERE chat=?)", (chat,))
+        db.execute("DELETE FROM pending_articles WHERE feed IN "
+                   "(SELECT id FROM feeds WHERE chat=?)", (chat,))
         db.execute("DELETE FROM feeds WHERE chat=?", (chat,))
         db.execute("DELETE FROM folders WHERE chat=?", (chat,))
         db.execute("DELETE FROM bot_settings WHERE chat=?", (chat,))
@@ -958,9 +1059,9 @@ def check_one_feed(sx, db, chats):
             if not item_matches_keywords(feed, item, global_settings):
                 db.execute("INSERT OR IGNORE INTO seen VALUES(?, ?)", (feed["id"], key))
                 continue
-            send_article(sx, db, feed, item)
-            db.execute("INSERT OR IGNORE INTO seen VALUES(?, ?)", (feed["id"], key))
-            db.commit()
+            queue_article(db, feed, item)
+            send_pending_article(sx, db)
+        prune_seen_articles(db, feed["id"])
         db.execute("UPDATE feeds SET error=NULL WHERE id=?", (feed["id"],))
     except (ValueError, OSError, ET.ParseError, EOFError, RuntimeError, HTTPException) as error:
         print(f"Feed error ({feed['url']}): {error}")
@@ -1004,7 +1105,8 @@ def main():
                     last_chat_check = 0
                 handle_event(sx, db, event, pending_files)
             else:
-                check_one_feed(sx, db, chats)
+                if not send_pending_article(sx, db):
+                    check_one_feed(sx, db, chats)
         except (OSError, websocket.WebSocketException) as error:
             print(f"Connection error: {error}. Is 'simplex-chat -p 5225' running?")
             sx = None

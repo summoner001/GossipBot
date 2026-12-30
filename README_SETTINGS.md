@@ -12,6 +12,8 @@ Edit the values with a text editor, save the file, stop the bot, and start it ag
 | `FIRST_ITEMS` | `2` | Number of newest articles sent immediately for a newly subscribed feed. |
 | `FEED_CHECK_SECONDS` | `900` | Minimum interval between checks of the same feed. `900` means 15 minutes. |
 | `MAX_FEEDS_PER_CHAT` | `100` | Maximum number of feeds one SimpleX chat can subscribe to. |
+| `MAX_SEEN_PER_FEED` | `1` | Maximum delivered article IDs retained per feed. `0` disables pruning. |
+| `MAX_PENDING_PER_FEED` | `100` | Maximum articles queued for retry per feed. `0` keeps every pending article until delivery. |
 | `MAX_MESSAGE_CHARS` | `4000` | Target maximum characters in one message before splitting. |
 | `MAX_PARTS` | `15` | Maximum number of parts generated for one article. Extra content is replaced by `[...]`. |
 | `MAX_DOWNLOAD_BYTES` | `5_000_000` | Maximum downloaded response size for feeds, websites, and OPML files (about 5 MB). |
@@ -48,6 +50,8 @@ The bot keeps a `next_check` time for every feed in its SQLite database. When th
 
 Articles already seen are ignored. New articles are filtered, formatted, split into messages if needed, and sent to the chat that owns the subscription.
 
+New articles are first stored in the `pending_articles` table. If sending fails because SimpleX Chat or SMP is unavailable, the article remains queued and is retried after restart. Successfully delivered IDs are stored in `seen`, with only the newest `MAX_SEEN_PER_FEED` IDs retained per feed. The default is `1`, so only the last delivered article remains as a marker. When `MAX_PENDING_PER_FEED` is greater than zero, the oldest queued article is removed when the per-feed limit is exceeded. The operator can set any positive limit, or `0` to retain every queued article until delivery. Dropped-article counts are remembered per feed and, after connectivity returns, the bot sends one warning before retrying the oldest remaining article. The warning advises increasing `MAX_PENDING_PER_FEED` to avoid missing articles during an outage. After a pending queue has drained, only the last delivered marker remains. The bot cannot fetch articles while it or its Internet connection is down, so feed sources must still retain articles for a later check.
+
 For a fresh subscription, the feed is marked so that only `FIRST_ITEMS` newest articles are sent initially. Later checks send only newly encountered articles.
 
 Changing `FEED_CHECK_SECONDS` does not instantly rewrite every feed's existing schedule. A feed uses the new interval when it is checked again and its `next_check` time is assigned.
@@ -61,3 +65,12 @@ Feed cleanup does not change `FEED_CHECK_SECONDS`: `/unsub ALL` removes all subs
 Subscriptions and seen article IDs are stored in `rssbot_data/bot.db`. OPML imports are stored temporarily under `rssbot_data/in`, exports under `rssbot_data/out`, and downloaded pictures under `rssbot_data/img`.
 
 Do not delete `rssbot_data` unless you intend to lose subscriptions and article history.
+
+To keep the journal bounded on a systemd host, an administrator may optionally create `/etc/systemd/journald.conf.d/gossipbot.conf` with a host-wide limit such as:
+
+```ini
+[Journal]
+SystemMaxUse=100M
+```
+
+Then run `sudo systemctl restart systemd-journald`. This is not enabled by GossipBot and is not a replacement for the bot's database limits.

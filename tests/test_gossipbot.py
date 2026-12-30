@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import gossipbot
 
@@ -11,6 +12,10 @@ class FakeSimpleX:
 
     def reply(self, chat, text):
         self.replies.append((chat, text))
+
+    def send(self, chat, text, quoted=None, file_path=None, preview=None):
+        self.replies.append((chat, text))
+        return None
 
 
 class GossipBotTests(unittest.TestCase):
@@ -77,6 +82,64 @@ class GossipBotTests(unittest.TestCase):
             self.db.execute("SELECT * FROM seen WHERE feed=?", (feed_id,)).fetchall(),
             [],
         )
+
+    def test_pending_articles_are_bounded_per_feed_and_retried(self):
+        feed_id = gossipbot.add_feed(self.db, 1, "https://example.com/feed", "Test")
+        feed = self.db.execute("SELECT * FROM feeds WHERE id=?", (feed_id,)).fetchone()
+        for index in range(gossipbot.MAX_PENDING_PER_FEED + 1):
+            item = {
+                "guid": f"article-{index}",
+                "title": f"Article {index}",
+                "link": f"https://example.com/article-{index}",
+                "body": "",
+                "date": None,
+                "media": [],
+                "tags": [],
+            }
+            gossipbot.queue_article(self.db, feed, item)
+
+        pending = self.db.execute(
+            "SELECT guid FROM pending_articles WHERE feed=? ORDER BY guid",
+            (feed_id,),
+        ).fetchall()
+        self.assertEqual(len(pending), gossipbot.MAX_PENDING_PER_FEED)
+        self.assertNotIn("article-0", [row["guid"] for row in pending])
+
+        with patch.object(gossipbot, "send_article") as send:
+            sx = FakeSimpleX()
+            self.assertTrue(gossipbot.send_pending_article(sx, self.db))
+        send.assert_called_once()
+        self.assertIn("1 older article(s) were skipped", sx.replies[-1][1])
+        self.assertIn("MAX_PENDING_PER_FEED=100", sx.replies[-1][1])
+        self.assertEqual(
+            self.db.execute(
+                "SELECT COUNT(*) FROM pending_articles WHERE feed=?", (feed_id,)
+            ).fetchone()[0],
+            gossipbot.MAX_PENDING_PER_FEED - 1,
+        )
+        self.assertEqual(
+            [row["guid"] for row in self.db.execute(
+                "SELECT guid FROM seen WHERE feed=?", (feed_id,)
+            ).fetchall()],
+            ["article-1"],
+        )
+
+    def test_seen_articles_are_bounded_per_feed(self):
+        feed_id = gossipbot.add_feed(self.db, 1, "https://example.com/feed", "Test")
+        for index in range(gossipbot.MAX_SEEN_PER_FEED + 5):
+            self.db.execute(
+                "INSERT INTO seen(feed, guid) VALUES(?, ?)", (feed_id, f"article-{index}")
+            )
+        self.db.commit()
+
+        gossipbot.prune_seen_articles(self.db, feed_id)
+        self.db.commit()
+
+        rows = self.db.execute(
+            "SELECT guid FROM seen WHERE feed=? ORDER BY guid", (feed_id,)
+        ).fetchall()
+        self.assertEqual(len(rows), gossipbot.MAX_SEEN_PER_FEED)
+        self.assertNotIn("article-0", [row["guid"] for row in rows])
 
     def test_unsubscribe_all_preserves_global_keywords(self):
         first_id = gossipbot.add_feed(self.db, 1, "https://example.com/first", "First")
