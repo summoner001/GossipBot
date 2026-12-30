@@ -78,6 +78,52 @@ class GossipBotTests(unittest.TestCase):
             [],
         )
 
+    def test_unsubscribe_all_preserves_global_keywords(self):
+        first_id = gossipbot.add_feed(self.db, 1, "https://example.com/first", "First")
+        second_id = gossipbot.add_feed(self.db, 1, "https://example.com/second", "Second")
+        gossipbot.set_global_keyword_setting(self.db, 1, "WhitelistSetting", "pelda")
+        gossipbot.set_global_keyword_setting(self.db, 1, "BlacklistSetting", "spam")
+        self.db.execute("INSERT INTO seen(feed, guid) VALUES(?, ?)", (first_id, "one"))
+        self.db.execute("INSERT INTO seen(feed, guid) VALUES(?, ?)", (second_id, "two"))
+        self.db.commit()
+
+        sx = FakeSimpleX()
+        gossipbot.handle_command(sx, self.db, 1, "/unsub ALL")
+
+        self.assertEqual(self.db.execute("SELECT * FROM feeds WHERE chat=1").fetchall(), [])
+        self.assertEqual(self.db.execute("SELECT * FROM seen").fetchall(), [])
+        self.assertEqual(
+            gossipbot.global_keyword_settings(self.db, 1),
+            {"WhitelistSetting": "pelda", "BlacklistSetting": "spam"},
+        )
+        self.assertIn("Unsubscribed all feeds.", sx.replies[-1][1])
+        self.assertIn("/clearall", sx.replies[-1][1])
+
+    def test_clearall_only_clears_the_current_chat(self):
+        current_feed = gossipbot.add_feed(self.db, 1, "https://example.com/current", "Current")
+        other_feed = gossipbot.add_feed(self.db, 2, "https://example.com/other", "Other")
+        gossipbot.set_global_keyword_setting(self.db, 1, "WhitelistSetting", "pelda")
+        gossipbot.set_global_keyword_setting(self.db, 2, "BlacklistSetting", "spam")
+        self.db.execute("INSERT INTO seen(feed, guid) VALUES(?, ?)", (current_feed, "current"))
+        self.db.execute("INSERT INTO seen(feed, guid) VALUES(?, ?)", (other_feed, "other"))
+        self.db.execute("INSERT INTO folders(chat, name) VALUES(?, ?)", (1, "Folder"))
+        self.db.commit()
+
+        sx = FakeSimpleX()
+        gossipbot.handle_command(sx, self.db, 1, "/clearall")
+
+        self.assertEqual(self.db.execute("SELECT * FROM feeds WHERE chat=1").fetchall(), [])
+        self.assertEqual(self.db.execute("SELECT * FROM seen WHERE feed=?", (current_feed,)).fetchall(), [])
+        self.assertEqual(self.db.execute("SELECT * FROM folders WHERE chat=1").fetchall(), [])
+        self.assertEqual(gossipbot.global_keyword_settings(self.db, 1), {})
+        self.assertIsNotNone(
+            self.db.execute("SELECT * FROM feeds WHERE id=?", (other_feed,)).fetchone()
+        )
+        self.assertEqual(
+            gossipbot.global_keyword_settings(self.db, 2),
+            {"BlacklistSetting": "spam"},
+        )
+
     def test_opml_import_and_export_keywords(self):
         opml = b'''<opml version="1.1"><body>
 <GossipBot:WhitelistSetting="pelda, politika"/>
