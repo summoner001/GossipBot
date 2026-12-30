@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -123,6 +124,26 @@ class GossipBotTests(unittest.TestCase):
             ).fetchall()],
             ["article-1"],
         )
+
+    def test_pending_article_serializes_datetime(self):
+        feed_id = gossipbot.add_feed(self.db, 1, "https://example.com/feed", "Test")
+        feed = self.db.execute("SELECT * FROM feeds WHERE id=?", (feed_id,)).fetchone()
+        item = {
+            "guid": "article",
+            "title": "Article",
+            "link": "https://example.com/article",
+            "body": "",
+            "date": datetime(2026, 12, 30, 14, 5, tzinfo=timezone.utc),
+            "media": [],
+            "tags": [],
+        }
+
+        gossipbot.queue_article(self.db, feed, item)
+        stored = self.db.execute(
+            "SELECT item FROM pending_articles WHERE feed=?", (feed_id,)
+        ).fetchone()
+        restored = gossipbot.json.loads(stored["item"])
+        self.assertEqual(restored["date"], "2026-12-30T14:05:00+00:00")
 
     def test_seen_articles_are_bounded_per_feed(self):
         feed_id = gossipbot.add_feed(self.db, 1, "https://example.com/feed", "Test")

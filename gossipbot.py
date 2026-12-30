@@ -422,10 +422,13 @@ def queue_article(db, feed, item):
         "SELECT 1 FROM seen WHERE feed=? AND guid=?", (feed["id"], key)
     ).fetchone():
         return False
+    stored_item = dict(item)
+    if stored_item.get("date") is not None:
+        stored_item["date"] = stored_item["date"].isoformat()
     db.execute(
         "INSERT OR IGNORE INTO pending_articles(feed, guid, item, queued_at) "
         "VALUES(?, ?, ?, ?)",
-        (feed["id"], key, json.dumps(item), time.time()),
+        (feed["id"], key, json.dumps(stored_item), time.time()),
     )
     prune_pending_articles(db, feed["id"])
     db.commit()
@@ -444,6 +447,8 @@ def send_pending_article(sx, db):
         return False
     feed = db.execute("SELECT * FROM feeds WHERE id=?", (pending["feed"],)).fetchone()
     item = json.loads(pending["item"])
+    if item.get("date"):
+        item["date"] = datetime.fromisoformat(item["date"])
     drop_row = db.execute(
         "SELECT count FROM pending_drops WHERE feed=?", (pending["feed"],)
     ).fetchone()
