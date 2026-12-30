@@ -65,14 +65,14 @@ BOT_COMMANDS = ("'Help':/help,'Subscribe':/'sub <link> <name>','Unsubscribe':/'u
                 "'Whitelist':/'whitelist [ID] <keywords>',"
                 "'Blacklist':/'blacklist [ID] <keywords>',"
                 "'Feeder options':/'feeder <ID> <ogimages|altid> <on|off>',"
-                "'Import OPML':/import,'Export OPML':/export,'New chat':/new")
+                "'Import OPML':/import,'Export OPML':/export,'Clear all':/clearall,'New chat':/new")
 # ------------------------------------------
 
 HELP = """*gossipbot*
 
 /sub <link> [name] [rss|website|alert] - Subscribe
 /sub <ID> [rss|website|alert] - Change an existing feed mode
-/unsub <ID> - Unsubscribe
+/unsub <ID>|ALL - Unsubscribe
 /list - Subscriptions
 /rename <ID> <name> - Change the shown name
 /whitelist [ID] "keywords" - Send only matching articles
@@ -83,6 +83,7 @@ HELP = """*gossipbot*
 /feeder <ID> ogimages|altid on|off - Feeder options
 /import - How to import an OPML file
 /export - Save your feeds as OPML
+/clearall - Delete all data for this chat
 /new - One-time link for a new, separate chat
 
 *Where the text comes from* (set with /sub):
@@ -756,10 +757,24 @@ def handle_command(sx, db, chat, text):
             new_id = add_feed(db, chat, url, name or feed_title, mode or "")
             answer = f"Subscribed: {name or feed_title} (ID: {new_id})"
     elif command == "/unsub" and len(args) == 1:
-        feed = own_feed(db, chat, args[0])
-        db.execute("DELETE FROM seen WHERE feed=?", (feed["id"],))
-        db.execute("DELETE FROM feeds WHERE id=?", (feed["id"],))
-        answer = f"Unsubscribed: {feed['title']}"
+        if args[0].lower() == "all":
+            db.execute("DELETE FROM seen WHERE feed IN (SELECT id FROM feeds WHERE chat=?)", (chat,))
+            db.execute("DELETE FROM feeds WHERE chat=?", (chat,))
+            answer = ("Unsubscribed all feeds. Your feed list is empty. "
+                      "Global white/blacklist keywords not deleted (only feed-specific ones). "
+                      "You can delete these white/blacklist with /clearall.")
+        else:
+            feed = own_feed(db, chat, args[0])
+            db.execute("DELETE FROM seen WHERE feed=?", (feed["id"],))
+            db.execute("DELETE FROM feeds WHERE id=?", (feed["id"],))
+            answer = f"Unsubscribed: {feed['title']}"
+    elif command == "/clearall":
+        db.execute("DELETE FROM seen WHERE feed IN (SELECT id FROM feeds WHERE chat=?)", (chat,))
+        db.execute("DELETE FROM feeds WHERE chat=?", (chat,))
+        db.execute("DELETE FROM folders WHERE chat=?", (chat,))
+        db.execute("DELETE FROM bot_settings WHERE chat=?", (chat,))
+        answer = ("Cleared all data for this chat. Feed list, subscriptions, folders, "
+                  "and global white/blacklist keywords were deleted.")
     elif command == "/import":
         answer = IMPORT_HELP
     elif command == "/list":
