@@ -1,2 +1,108 @@
 # GossipBot
-RSS feed bot for SimpleX Chat with opml support
+
+RSS feed bot for SimpleX Chat with OPML support. It runs on an Android phone, in Debian inside Termux.
+
+## Requirements
+
+- Android phone with [Termux](https://f-droid.org/packages/com.termux/) (install it from F-Droid)
+- A 64-bit system: `x86_64` or `aarch64`
+- SimpleX Chat app on the device you want to receive articles on
+
+## 1. Install Debian (in Termux)
+
+```bash
+pkg update && pkg upgrade -y
+pkg install -y proot-distro
+proot-distro install debian
+proot-distro login debian
+```
+
+All following commands run **inside Debian**.
+
+## 2. Install the dependencies
+
+```bash
+apt update && apt install -y curl ca-certificates python3 python3-websocket python3-pil nano procps
+```
+
+## 3. Install SimpleX Chat CLI
+
+Check your architecture:
+
+```bash
+uname -m
+```
+
+| Output | File on [GitHub releases](https://github.com/simplex-chat/simplex-chat/releases) |
+|---|---|
+| `aarch64` | `simplex-chat-ubuntu-24_04-aarch64` |
+| `x86_64` | `simplex-chat-ubuntu-24_04-x86_64` |
+| anything else (e.g. `armv7l`, `armv8l`) | not supported, there is no binary for it |
+
+This command picks the right file automatically:
+
+```bash
+curl -fL -o /usr/local/bin/simplex-chat https://github.com/simplex-chat/simplex-chat/releases/latest/download/simplex-chat-ubuntu-24_04-$(uname -m)
+chmod +x /usr/local/bin/simplex-chat
+```
+
+This always downloads the latest **stable** release. To update SimpleX later, stop it, run the two commands above again and restart it.
+
+## 4. Create the bot profile
+
+```bash
+simplex-chat
+```
+
+Enter a name for the bot, then quit with `/quit`.
+
+## 5. Run
+
+You need two Termux sessions. Swipe from the left edge and tap **New session** for the second one.
+
+**Session 1** (SimpleX):
+
+```bash
+termux-wake-lock
+proot-distro login debian
+simplex-chat -p 5225
+```
+
+**Session 2** (bot). This downloads the latest version, overwrites the old script and starts it:
+
+```bash
+proot-distro login debian
+cd ~ && curl -fsSL https://raw.githubusercontent.com/summoner001/GossipBot/refs/heads/main/gossipbot.py -o gossipbot.py && sed -i 's/^DRY_RUN = True/DRY_RUN = False/' gossipbot.py && python3 gossipbot.py
+```
+
+To start without updating:
+
+```bash
+cd ~ && python3 gossipbot.py
+```
+
+The bot prints its address (`Bot address: ...`). Open it in your SimpleX app to connect, then send `/help`.
+
+## Stop
+
+Stop the bot and SimpleX with `Ctrl+C` in their sessions. Then type `exit` to leave Debian and release the wake lock in Termux:
+
+```bash
+termux-wake-unlock
+```
+
+## Troubleshooting
+
+```bash
+pgrep -af "gossipbot|simplex-chat"   # what is running?
+pkill -f gossipbot.py                # only if Ctrl+C does not stop the bot
+pkill simplex-chat                   # only if Ctrl+C does not stop SimpleX
+```
+
+- Turn off battery optimization for Termux, otherwise Android may stop the bot.
+- Subscriptions are stored in `~/rssbot_data`. Do not delete this folder.
+
+## Security
+
+- Anyone who has the bot address can connect and add feeds.
+- The update command runs whatever is in this repository. Use it only if you trust it.
