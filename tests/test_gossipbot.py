@@ -148,6 +148,56 @@ class GossipBotTests(unittest.TestCase):
             1,
         )
 
+    def test_feed_check_starts_after_last_seen_article(self):
+        feed_id = gossipbot.add_feed(self.db, 1, "https://example.com/feed", "Test")
+        feed = self.db.execute("SELECT * FROM feeds WHERE id=?", (feed_id,)).fetchone()
+        self.db.execute("UPDATE feeds SET fresh=0 WHERE id=?", (feed_id,))
+        self.db.execute(
+            "INSERT INTO seen(feed, guid) VALUES(?, ?)", (feed_id, "middle")
+        )
+        self.db.commit()
+        items = [
+            {
+                "guid": "old",
+                "title": "Old",
+                "link": "https://example.com/old",
+                "body": "",
+                "date": None,
+                "media": [],
+                "tags": [],
+            },
+            {
+                "guid": "middle",
+                "title": "Middle",
+                "link": "https://example.com/middle",
+                "body": "",
+                "date": None,
+                "media": [],
+                "tags": [],
+            },
+            {
+                "guid": "new",
+                "title": "New",
+                "link": "https://example.com/new",
+                "body": "",
+                "date": None,
+                "media": [],
+                "tags": [],
+            },
+        ]
+
+        with (
+            patch.object(gossipbot, "download", return_value=b""),
+            patch.object(gossipbot, "parse_feed", return_value=("Test", items)),
+            patch.object(gossipbot, "send_pending_article", return_value=True),
+        ):
+            gossipbot.check_one_feed(FakeSimpleX(), self.db, {1})
+
+        pending = self.db.execute(
+            "SELECT guid FROM pending_articles WHERE feed=?", (feed_id,)
+        ).fetchall()
+        self.assertEqual([row["guid"] for row in pending], ["new"])
+
     def test_simplex_send_accepts_response_without_item_id(self):
         sx = object.__new__(gossipbot.SimpleX)
         sx.command = unittest.mock.Mock(return_value={"chatItems": []})
