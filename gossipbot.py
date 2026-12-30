@@ -365,7 +365,9 @@ def add_feed(db, chat, url, title=None, mode=""):
 
 
 FEEDER_NS = "https://nononsenseapps.com/feeder"
+GOSSIPBOT_NS = "https://github.com/summoner001/GossipBot"
 FEEDER_OPTIONS = {"ogimages": "fetchOgImages", "altid": "alternateId"}
+KEYWORD_ATTRS = ("WhitelistKeywords", "BlacklistKeywords")
 
 
 def settings(feed):
@@ -374,6 +376,22 @@ def settings(feed):
     data.setdefault("attrs", {})
     data.setdefault("folder", "")
     return data
+
+
+def keyword_list(value):
+    """Returns normalized comma-separated keywords."""
+    return [word.strip().casefold() for word in (value or "").split(",") if word.strip()]
+
+
+def item_matches_keywords(feed, item):
+    """Returns whether an item passes the feed's blacklist and whitelist."""
+    attrs = settings(feed)["attrs"]
+    whitelist = keyword_list(attrs.get("WhitelistKeywords"))
+    blacklist = keyword_list(attrs.get("BlacklistKeywords") or attrs.get("BlackistKeywords"))
+    text = f"{item.get('title', '')}\n{html_to_text(item.get('body', ''), base_url=item.get('link', ''))}".casefold()
+    if any(keyword in text for keyword in blacklist):
+        return False
+    return not whitelist or any(keyword in text for keyword in whitelist)
 
 
 def item_keys(feed, item):
@@ -415,8 +433,14 @@ def import_opml(db, chat, data):
             if not url:
                 walk(outline, path + [name])
                 continue
-            attrs = {key.split("}")[1]: value for key, value in outline.attrib.items()
-                     if key.startswith("{" + FEEDER_NS + "}")}
+            attrs = {}
+            for key, value in outline.attrib.items():
+                if key.startswith("{" + FEEDER_NS + "}"):
+                    attrs[key.split("}", 1)[1]] = value
+                else:
+                    local_name = key.split("}", 1)[1] if "}" in key else key.split(":", 1)[-1]
+                    if local_name in KEYWORD_ATTRS or local_name == "BlackistKeywords":
+                        attrs[local_name] = value
             stored = json.dumps({"attrs": attrs, "folder": " / ".join(path)})
             full = attrs.get("fullTextByDefault") == "true"
             mode = outline.get("gossipMode") or ("full" if full else "")
@@ -459,12 +483,15 @@ def export_opml(db, chat):
         data = settings(feed)
         attrs = dict(data["attrs"])
         attrs["fullTextByDefault"] = "true" if feed["mode"] in ("full", "choose") else "false"
-        line = "<outline " + " ".join(f"feeder:{key}={quoteattr(value)}" for key, value in attrs.items())
+        line = "<outline " + " ".join(
+            f"{'GossipBot' if key in KEYWORD_ATTRS or key == 'BlackistKeywords' else 'feeder'}:"
+            f"{key}={quoteattr(value)}" for key, value in attrs.items()
+        )
         line += (f' gossipMode={quoteattr("alert" if feed["mode"] == "choose" else feed["mode"])} type="rss" title={quoteattr(feed["title"])} '
                  f'text={quoteattr(feed["title"])} xmlUrl={quoteattr(feed["url"])}/>')
         folders.setdefault(data["folder"], []).append(line)
     out = ['<?xml version="1.0" encoding="UTF-8"?>',
-           f'<opml version="1.1" xmlns:feeder="{FEEDER_NS}">', "<body>"]
+           f'<opml version="1.1" xmlns:feeder="{FEEDER_NS}" xmlns:GossipBot="{GOSSIPBOT_NS}">', "<body>"]
     for folder, lines in folders.items():
         if folder:
             out.append(f"<outline title={quoteattr(folder)} text={quoteattr(folder)}>")
@@ -786,6 +813,9 @@ def check_one_feed(sx, db, chats):
         for item in items:
             key = item_keys(feed, item)[0]
             if db.execute("SELECT 1 FROM seen WHERE feed=? AND guid=?", (feed["id"], key)).fetchone():
+                continue
+            if not item_matches_keywords(feed, item):
+                db.execute("INSERT OR IGNORE INTO seen VALUES(?, ?)", (feed["id"], key))
                 continue
             send_article(sx, db, feed, item)
             db.execute("INSERT OR IGNORE INTO seen VALUES(?, ?)", (feed["id"], key))
