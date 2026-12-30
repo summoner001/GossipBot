@@ -72,7 +72,13 @@ proot-distro login debian
 simplex-chat -p 5225
 ```
 
-**Session 2** (bot). This downloads the latest version, overwrites the old script and starts it:
+**Session 2** (bot). Stop the bot in the running session first (`Ctrl+C`). If the Python packages are missing, install them:
+
+```bash
+apt install python3 python3-websocket python3-pil
+```
+
+Then this command downloads the new `gossipbot.py`, overwrites the old file, sets `DRY_RUN` to `False`, and starts the bot:
 
 ```bash
 proot-distro login debian
@@ -106,11 +112,17 @@ pkill simplex-chat                   # only if Ctrl+C does not stop SimpleX
 - Turn off battery optimization for Termux, otherwise Android may stop the bot.
 - Subscriptions are stored in `~/rssbot_data`. Do not delete this folder.
 
-## Adatbázis és újrapróbálás
+## Database and retries
 
-A bot alapértelmezetten csak az utolsó kézbesített cikkazonosítót őrzi meg feedenként. Ha az SMP/SimpleX küldés ideiglenesen nem működik, a cikk várólistára kerül, és a bot újraindítás után is újrapróbálja. A `gossipbot.py` tetején a `MAX_PENDING_PER_FEED` tetszőleges pozitív érték lehet; alapértelmezés szerint 100 függő cikket tart meg feedenként. `0` esetén minden függő cikket megőriz a kézbesítésig. A korlát túllépésekor a legrégebbi cikk törlődik, és a bot a kapcsolat helyreállása után egyszer figyelmeztetést küld a kimaradt cikkek számáról, majd továbbítja a megmaradtakat. A várólista kiürülése után ismét csak az utolsó kézbesített cikk jelzője marad.
+By default, the bot keeps only the last successfully delivered article ID per feed. If SMP/SimpleX sending is temporarily unavailable, articles are queued and retried after restart. `MAX_PENDING_PER_FEED` in `gossipbot.py` may be any positive value; the default keeps at most 100 pending articles per feed. A value of `0` keeps every pending article until delivery. When the limit is exceeded, the oldest article is dropped. After connectivity returns, the bot sends one warning containing the number of skipped articles and then delivers the remaining queued articles. Once the pending queue drains, only the last delivered article marker remains.
 
-A rendszergazda kézzel törölheti a botot megállítása után a `rssbot_data/bot.db` fájlt, beleértve szükség esetén a `-wal` és `-shm` SQLite mellékfájlokat is. A következő indítás automatikusan új, üres adatbázist hoz létre.
+An administrator can reset the database manually. Stop the bot first, then run:
+
+```bash
+rm -f ~/rssbot_data/bot.db ~/rssbot_data/bot.db-wal ~/rssbot_data/bot.db-shm
+```
+
+The next start automatically creates a new, empty `bot.db`. This removes all feeds, settings, article IDs, and pending articles.
 
 ## Security
 
