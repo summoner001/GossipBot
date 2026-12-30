@@ -58,6 +58,26 @@ class GossipBotTests(unittest.TestCase):
         feed = self.db.execute("SELECT * FROM feeds WHERE id=?", (feed_id,)).fetchone()
         self.assertEqual(gossipbot.settings(feed)["attrs"]["WhitelistKeywords"], "")
 
+    def test_unsubscribe_removes_feed_and_feed_level_keywords(self):
+        feed_id = gossipbot.add_feed(self.db, 1, "https://example.com/feed", "Test")
+        feed = self.db.execute("SELECT * FROM feeds WHERE id=?", (feed_id,)).fetchone()
+        data = gossipbot.settings(feed)
+        data["attrs"]["WhitelistKeywords"] = "pelda"
+        data["attrs"]["BlacklistKeywords"] = "spam"
+        self.db.execute("UPDATE feeds SET opml=? WHERE id=?", (gossipbot.json.dumps(data), feed_id))
+        self.db.commit()
+
+        sx = FakeSimpleX()
+        gossipbot.handle_command(sx, self.db, 1, f"/unsub {feed_id}")
+
+        self.assertIsNone(
+            self.db.execute("SELECT * FROM feeds WHERE id=?", (feed_id,)).fetchone()
+        )
+        self.assertEqual(
+            self.db.execute("SELECT * FROM seen WHERE feed=?", (feed_id,)).fetchall(),
+            [],
+        )
+
     def test_opml_import_and_export_keywords(self):
         opml = b'''<opml version="1.1"><body>
 <GossipBot:WhitelistSetting="pelda, politika"/>

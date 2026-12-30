@@ -10,7 +10,7 @@ The command menu is configured by `BOT_COMMANDS` in `gossipbot.py`.
 |---|---|
 | `/sub <link> [name] [rss\|website\|alert]` | Subscribes to an RSS/Atom feed or website feed. The optional name is the label shown in `/list`. |
 | `/sub <ID> [rss\|website\|alert]` | Changes the text mode of an existing subscription. |
-| `/unsub <ID>` | Removes a subscription and its remembered article IDs. |
+| `/unsub <ID>` | Removes a subscription, its remembered article IDs, and its feed-level whitelist/blacklist settings. |
 | `/list` | Lists subscriptions, IDs, modes, and keyword settings for the current chat. |
 | `/rename <ID> <name>` | Changes the displayed name of a subscription. |
 | `/whitelist [ID] "keywords"` | Sends only articles matching at least one keyword. With no ID, it applies globally to the chat. |
