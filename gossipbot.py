@@ -186,6 +186,13 @@ def format_link(label, url):
     return f"{lead}[{text}]({url}){edge}"
 
 
+def format_url(label, url):
+    """Returns a compact, consistently formatted SimpleX link."""
+    if not url:
+        return "-"
+    return format_link(label, url)
+
+
 def html_to_text(html, article=False, base_url=""):
     parser = TextExtractor(article, base_url)
     parser.feed(html)
@@ -711,7 +718,8 @@ def send_article(sx, db, feed, item):
     lines = [f"# {title or 'New article'}"]
     date = item["date"].astimezone().strftime("%Y.%m.%d. %H:%M") if item["date"] else "-"
     if feed["mode"] == "alert":
-        lines += [f"Name: **{feed['title']}**", f"Date: **{date}**", f"Article link: {item['link']}"]
+        lines += [f"**Name:** {feed['title']}", f"**Date:** {date}",
+                  f"**Link:** {format_url('Jump to article', item['link'])}"]
         sx.send(feed["chat"], "\n".join(lines))
         return
 
@@ -735,8 +743,9 @@ def send_article(sx, db, feed, item):
         if picture:
             pictures.append(picture)
         else:
-            image_links.append(f"Image: {url}")
-    lines += [f"Feed from: {feed['title']}", f"Date: **{date}**", f"Link: {item['link']}", ""]
+            image_links.append(format_url("image", url))
+    lines += [f"**Name:** {feed['title']}", f"**Date:** {date}",
+              f"**Link:** {format_url('Jump to article', item['link'])}", ""]
     message = "\n".join(lines) + "\n" + "\n\n".join([text] + image_links)
     parts = split_text(message.strip())
     if len(parts) > MAX_PARTS:
