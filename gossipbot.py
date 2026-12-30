@@ -1056,6 +1056,7 @@ def check_one_feed(sx, db, chats):
         if feed["title"] == feed["url"]:
             db.execute("UPDATE feeds SET title=? WHERE id=?", (title, feed["id"]))
             feed = db.execute("SELECT * FROM feeds WHERE id=?", (feed["id"],)).fetchone()
+        was_fresh = bool(feed["fresh"])
         if feed["fresh"] and items:
             keep = 0 if feed["fresh"] == 2 else FIRST_ITEMS
             old_items = items if feed["fresh"] == 2 else items[:-keep] if keep else items
@@ -1063,7 +1064,18 @@ def check_one_feed(sx, db, chats):
                 for key in item_keys(feed, item):
                     db.execute("INSERT OR IGNORE INTO seen VALUES(?, ?)", (feed["id"], key))
             db.execute("UPDATE feeds SET fresh=0 WHERE id=?", (feed["id"],))
-        for item in items:
+        start_index = 0
+        if not was_fresh:
+            seen_keys = {
+                row["guid"]
+                for row in db.execute(
+                    "SELECT guid FROM seen WHERE feed=?", (feed["id"],)
+                )
+            }
+            for index, item in enumerate(items):
+                if item_keys(feed, item)[0] in seen_keys:
+                    start_index = index + 1
+        for item in items[start_index:]:
             key = item_keys(feed, item)[0]
             if db.execute("SELECT 1 FROM seen WHERE feed=? AND guid=?", (feed["id"], key)).fetchone():
                 continue
