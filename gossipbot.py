@@ -62,10 +62,8 @@ ALERT_WORDS = 5                # used when an article has no title
 # Command menu in the SimpleX app: 'label':/'command <parameter>'
 BOT_COMMANDS = ("'Help':/help,'Subscribe':/'sub <link> <name>','Unsubscribe':/'unsub <ID>',"
                 "'My feeds':/list,'Rename':/'rename <ID> <name>',"
-                "'Global whitelist':/'whitelist <keywords>',"
-                "'Global blacklist':/'blacklist <keywords>',"
-                "'Feed whitelist':/'whitelist <ID> <keywords>',"
-                "'Feed blacklist':/'blacklist <ID> <keywords>',"
+                "'Whitelist':/'whitelist [ID] <keywords>',"
+                "'Blacklist':/'blacklist [ID] <keywords>',"
                 "'Feeder options':/'feeder <ID> <ogimages|altid> <on|off>',"
                 "'Import OPML':/import,'Export OPML':/export,'New chat':/new")
 # ------------------------------------------
