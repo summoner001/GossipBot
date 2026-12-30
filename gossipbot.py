@@ -70,6 +70,7 @@ BOT_COMMANDS = ("'Help':/help,'Subscribe':/'sub <link> <name>','Unsubscribe':/'u
 HELP = """*gossipbot*
 
 /sub <link> [name] [rss|website|alert] - Subscribe
+/sub <ID> [rss|website|alert] - Change an existing feed mode
 /unsub <ID> - Unsubscribe
 /list - Subscriptions
 /rename <ID> <name> - Change the shown name
@@ -705,6 +706,18 @@ def handle_command(sx, db, chat, text):
     words = text.split()
     command, args = words[0].lower(), words[1:]
     if command == "/sub" and args:
+        if args[0].isdigit():
+            feed = own_feed(db, chat, args[0])
+            if len(args) > 2:
+                raise ValueError("Use /sub <ID> [rss|website|alert].")
+            mode = read_mode(args[1]) if len(args) == 2 else ""
+            if len(args) == 2 and mode is None:
+                raise ValueError("Use /sub <ID> [rss|website|alert].")
+            db.execute("UPDATE feeds SET mode=? WHERE id=?", (mode, feed["id"]))
+            answer = f"Feed mode updated for {feed['title']}."
+            db.commit()
+            sx.reply(chat, answer)
+            return
         url, rest, mode = args[0], args[1:], None
         if {"full", "alert"} <= {read_mode(word) for word in rest[-2:]}:
             sx.reply(chat, "Website and alert cannot be used together. Send /sub again with only one of them.")
