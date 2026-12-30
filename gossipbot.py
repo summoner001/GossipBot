@@ -73,10 +73,10 @@ HELP = """*gossipbot*
 /unsub <ID> - Unsubscribe
 /list - Subscriptions
 /rename <ID> <name> - Change the shown name
-/whitelist <ID> "keywords" - Send only matching articles
-/blacklist <ID> "keywords" - Skip matching articles
-/whitelist "keywords" - Apply to every feed
-/blacklist "keywords" - Apply to every feed
+/whitelist [ID] "keywords" - Send only matching articles
+/blacklist [ID] "keywords" - Skip matching articles
+  Without ID: apply globally to every feed
+  With ID: apply only to that feed
 /feeder <ID> ogimages|altid on|off - Feeder options
 /import - How to import an OPML file
 /export - Save your feeds as OPML
@@ -724,19 +724,18 @@ def handle_command(sx, db, chat, text):
         feed = own_feed(db, chat, args[0])
         db.execute("UPDATE feeds SET title=? WHERE id=?", (" ".join(args[1:]), feed["id"]))
         answer = "Renamed."
-    elif command in ("/whitelist", "/blacklist", "/blacklistlist") and args:
-        normalized = "/blacklist" if command == "/blacklistlist" else command
-        attr = "WhitelistKeywords" if normalized == "/whitelist" else "BlacklistKeywords"
-        key = "WhitelistSetting" if normalized == "/whitelist" else "BlacklistSetting"
+    elif command in ("/whitelist", "/blacklist") and args:
+        attr = "WhitelistKeywords" if command == "/whitelist" else "BlacklistKeywords"
+        key = "WhitelistSetting" if command == "/whitelist" else "BlacklistSetting"
         if args[0].isdigit():
             feed = own_feed(db, chat, args[0])
             value = " ".join(args[1:]).strip().strip("\"'")
             db.execute("UPDATE feeds SET opml=? WHERE id=?", (set_feed_keywords(feed, attr, value), feed["id"]))
-            answer = f"{normalized[1:].title()} updated for {feed['title']}."
+            answer = f"{command[1:].title()} updated for {feed['title']}."
         else:
             value = " ".join(args).strip().strip("\"'")
             set_global_keyword_setting(db, chat, key, value)
-            answer = f"{normalized[1:].title()} updated globally."
+            answer = f"{command[1:].title()} updated globally."
     elif (command == "/feeder" and len(args) == 3 and args[1].lower() in FEEDER_OPTIONS
           and args[2].lower() in ("on", "off")):
         feed = own_feed(db, chat, args[0])
