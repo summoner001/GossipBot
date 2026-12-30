@@ -2,6 +2,8 @@
 
 RSS feed bot for SimpleX Chat with OPML support. It runs on an Android phone, in Debian inside Termux.
 
+For the English setup guide, see [README_EN.md](README_EN.md). Python configuration is documented in [README_SETTINGS.md](README_SETTINGS.md), and the SimpleX Chat commands and in-app behavior are documented in [README_INAPP_HELP.md](README_INAPP_HELP.md).
+
 ## Requirements
 
 - Android phone with [Termux](https://f-droid.org/packages/com.termux/) (install it from F-Droid)
