@@ -77,6 +77,7 @@ HELP = """*gossipbot*
 /blacklist [ID] "keywords" - Skip matching articles
   Without ID: apply globally to every feed
   With ID: apply only to that feed
+  Use remove instead of keywords to clear the list
 /feeder <ID> ogimages|altid on|off - Feeder options
 /import - How to import an OPML file
 /export - Save your feeds as OPML
@@ -669,12 +670,22 @@ def list_feeds(db, chat):
     rows = db.execute("SELECT * FROM feeds WHERE chat=? ORDER BY id", (chat,)).fetchall()
     if not rows:
         return "You have no subscriptions yet. /help"
+    global_settings = global_keyword_settings(db, chat)
     lines = []
     for row in rows:
         shown = "website" if row["mode"] == "full" else row["mode"]
         mode = f" [{shown}]" if shown else ""
+        attrs = settings(row)["attrs"]
+        if attrs.get("WhitelistKeywords"):
+            mode += " [whitelist]"
+        if attrs.get("BlacklistKeywords") or attrs.get("BlackistKeywords"):
+            mode += " [blacklist]"
         error = " Error: " + row["error"] if row["error"] else ""
         lines.append(f"{row['id']} – {row['title']}{mode}{error}")
+    if global_settings.get("WhitelistSetting"):
+        lines.append(f"Global whitelist: {global_settings['WhitelistSetting']}")
+    if global_settings.get("BlacklistSetting"):
+        lines.append(f"Global blacklist: {global_settings['BlacklistSetting']}")
     return "\n".join(lines)
 
 
@@ -730,12 +741,18 @@ def handle_command(sx, db, chat, text):
         if args[0].isdigit():
             feed = own_feed(db, chat, args[0])
             value = " ".join(args[1:]).strip().strip("\"'")
+            if value.lower() == "remove":
+                value = ""
             db.execute("UPDATE feeds SET opml=? WHERE id=?", (set_feed_keywords(feed, attr, value), feed["id"]))
-            answer = f"{command[1:].title()} updated for {feed['title']}."
+            answer = (f"{command[1:].title()} removed from {feed['title']}."
+                      if not value else f"{command[1:].title()} updated for {feed['title']}.")
         else:
             value = " ".join(args).strip().strip("\"'")
+            if value.lower() == "remove":
+                value = ""
             set_global_keyword_setting(db, chat, key, value)
-            answer = f"{command[1:].title()} updated globally."
+            answer = (f"{command[1:].title()} removed globally."
+                      if not value else f"{command[1:].title()} updated globally.")
     elif (command == "/feeder" and len(args) == 3 and args[1].lower() in FEEDER_OPTIONS
           and args[2].lower() in ("on", "off")):
         feed = own_feed(db, chat, args[0])
