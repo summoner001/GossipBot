@@ -13,10 +13,10 @@ The command menu is configured by `BOT_COMMANDS` in `gossipbot.py`.
 | `/unsub <ID>` | Removes a subscription and its remembered article IDs. |
 | `/list` | Lists subscriptions, IDs, modes, and keyword settings for the current chat. |
 | `/rename <ID> <name>` | Changes the displayed name of a subscription. |
-| `/whitelist [ID] "keywords"` | Sends only articles matching at least one keyword. With no ID, it applies globally to the chat. |
-| `/blacklist [ID] "keywords"` | Skips articles matching at least one keyword. With no ID, it applies globally to the chat. |
-| `/whitelist [ID] remove` | Clears the whitelist at feed level or globally. |
-| `/blacklist [ID] remove` | Clears the blacklist at feed level or globally. |
+| `/whitelist [ID] "keywords"` | Sends only articles matching at least one keyword. With no ID, it applies globally all feeds. |
+| `/blacklist [ID] "keywords"` | Skips articles matching at least one keyword. With no ID, it applies globally to all feeds. |
+| `/whitelist [ID] remove` | Clears the whitelist at feed level. With no ID, it applies globally to all feeds. |
+| `/blacklist [ID] remove` | Clears the blacklist at feed level. With no ID, it applies globally to all feeds. |
 | `/feeder <ID> ogimages\|altid on\|off` | Enables or disables a feeder option for one feed. |
 | `/import` | Explains how to attach and import an OPML file. |
 | `/export` | Creates an OPML file containing the current chat's subscriptions and keyword settings. |
