@@ -4,7 +4,7 @@ RSS feed bot for SimpleX Chat with OPML support. It runs on an Android phone, in
 
 * [README_Installation_guide.md](README.md) - How to install Debian in Termux and setup SimpleX Chat CLI in termux
 * [README_SETTINGS.md](README_SETTINGS.md) - How to setup the bot inside the gossipbot.py file
-* [README_INAPP_HELP.md](README_INAPP_HELP.md) - How to interact with the bot inside the SimpleX Chat apps, including `/unsub ALL` and `/clearall`
+* [README_INAPP_HELP.md](README_INAPP_HELP.md) - How to interact with the bot inside the SimpleX Chat apps.
 
 ## Requirements
 
