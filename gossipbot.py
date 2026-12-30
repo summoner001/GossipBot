@@ -20,6 +20,7 @@ import io
 import ipaddress
 import json
 import os
+import re
 import socket
 import sqlite3
 import time
@@ -74,6 +75,8 @@ HELP = """*gossipbot*
 /rename <ID> <name> - Change the shown name
 /whitelist <ID> "keywords" - Send only matching articles
 /blacklist <ID> "keywords" - Skip matching articles
+/whitelist "keywords" - Apply to every feed
+/blacklist "keywords" - Apply to every feed
 /feeder <ID> ogimages|altid on|off - Feeder options
 /import - How to import an OPML file
 /export - Save your feeds as OPML
@@ -349,6 +352,8 @@ def open_database():
             chat INTEGER, url TEXT, title TEXT, folder INTEGER, full INTEGER DEFAULT 0,
             fresh INTEGER DEFAULT 1, next_check REAL DEFAULT 0, error TEXT, UNIQUE(chat, url));
         CREATE TABLE IF NOT EXISTS seen(feed INTEGER, guid TEXT, UNIQUE(feed, guid));
+        CREATE TABLE IF NOT EXISTS bot_settings(chat INTEGER, key TEXT, value TEXT,
+            PRIMARY KEY(chat, key));
     """)
     if "mode" not in [row["name"] for row in db.execute("PRAGMA table_info(feeds)")]:
         db.execute("ALTER TABLE feeds ADD COLUMN mode TEXT DEFAULT ''")
@@ -387,16 +392,38 @@ def keyword_list(value):
     return [word.strip().casefold() for word in (value or "").split(",") if word.strip()]
 
 
-def item_matches_keywords(feed, item):
+def global_keyword_settings(db, chat):
+    rows = db.execute(
+        "SELECT key, value FROM bot_settings WHERE chat=? "
+        "AND key IN ('WhitelistSetting', 'BlacklistSetting')", (chat,)
+    ).fetchall()
+    return {row["key"]: row["value"] for row in rows}
+
+
+def set_global_keyword_setting(db, chat, key, value):
+    db.execute(
+        "INSERT INTO bot_settings(chat, key, value) VALUES(?,?,?) "
+        "ON CONFLICT(chat, key) DO UPDATE SET value=excluded.value",
+        (chat, key, value),
+    )
+
+
+def item_matches_keywords(feed, item, global_settings=None):
     """Returns whether an item passes the feed's blacklist and whitelist."""
     attrs = settings(feed)["attrs"]
-    whitelist = keyword_list(attrs.get("WhitelistKeywords"))
+    whitelist_groups = [
+        keyword_list(value) for value in (
+            global_settings.get("WhitelistSetting", "") if global_settings else "",
+            attrs.get("WhitelistKeywords"),
+        ) if value
+    ]
     blacklist = keyword_list(attrs.get("BlacklistKeywords") or attrs.get("BlackistKeywords"))
+    blacklist += keyword_list(global_settings.get("BlacklistSetting", "") if global_settings else "")
     tags = " ".join(item.get("tags", []))
     text = f"{item.get('title', '')}\n{tags}\n{html_to_text(item.get('body', ''), base_url=item.get('link', ''))}".casefold()
     if any(keyword in text for keyword in blacklist):
         return False
-    return not whitelist or any(keyword in text for keyword in whitelist)
+    return all(any(keyword in text for keyword in whitelist) for whitelist in whitelist_groups)
 
 
 def item_keys(feed, item):
@@ -424,9 +451,31 @@ def og_image(link):
 # ---------------- OPML ----------------
 
 def import_opml(db, chat, data):
-    body = parse_xml(data).find("body")
+    if isinstance(data, bytes):
+        data = data.decode("utf-8", errors="replace")
+    data = re.sub(
+        r'<GossipBot:(Whitelist|Blacklist)Setting\s*=\s*("[^"]*"|\'[^\']*\')\s*/>',
+        lambda match: f'<GossipBot:{match.group(1)}Setting value={match.group(2)} />',
+        data,
+        flags=re.I,
+    )
+    if "GossipBot:" in data and "xmlns:GossipBot=" not in data:
+        data = re.sub(
+            r"<opml\b",
+            '<opml xmlns:GossipBot="urn:gossipbot"',
+            data,
+            count=1,
+            flags=re.I,
+        )
+    root = parse_xml(data.encode("utf-8"))
+    body = root.find("body")
     if body is None:
         raise ValueError("This is not an OPML file.")
+    for node in root.iter():
+        name = local(node)
+        if name in ("WhitelistSetting", "BlacklistSetting"):
+            value = node.get("value", node.get("keywords", node.text or ""))
+            set_global_keyword_setting(db, chat, name, value)
     added = updated = skipped = 0
     conflicts = []
 
@@ -494,6 +543,10 @@ def export_opml(db, chat):
     out = ['<?xml version="1.0" encoding="UTF-8"?>',
            '<opml version="1.1" xmlns:feeder="urn:gossipbot:feeder" '
            'xmlns:GossipBot="urn:gossipbot">', "<body>"]
+    global_settings = global_keyword_settings(db, chat)
+    for key in ("WhitelistSetting", "BlacklistSetting"):
+        value = global_settings.get(key, "")
+        out.append(f'<GossipBot:{key} value={quoteattr(value)} />')
     for folder, lines in folders.items():
         if folder:
             out.append(f"<outline title={quoteattr(folder)} text={quoteattr(folder)}>")
@@ -671,12 +724,19 @@ def handle_command(sx, db, chat, text):
         feed = own_feed(db, chat, args[0])
         db.execute("UPDATE feeds SET title=? WHERE id=?", (" ".join(args[1:]), feed["id"]))
         answer = "Renamed."
-    elif command in ("/whitelist", "/blacklist") and len(args) >= 2:
-        feed = own_feed(db, chat, args[0])
-        attr = "WhitelistKeywords" if command == "/whitelist" else "BlacklistKeywords"
-        value = " ".join(args[1:]).strip().strip("\"'")
-        db.execute("UPDATE feeds SET opml=? WHERE id=?", (set_feed_keywords(feed, attr, value), feed["id"]))
-        answer = f"{command[1:].title()} updated for {feed['title']}."
+    elif command in ("/whitelist", "/blacklist", "/blacklistlist") and args:
+        normalized = "/blacklist" if command == "/blacklistlist" else command
+        attr = "WhitelistKeywords" if normalized == "/whitelist" else "BlacklistKeywords"
+        key = "WhitelistSetting" if normalized == "/whitelist" else "BlacklistSetting"
+        if args[0].isdigit():
+            feed = own_feed(db, chat, args[0])
+            value = " ".join(args[1:]).strip().strip("\"'")
+            db.execute("UPDATE feeds SET opml=? WHERE id=?", (set_feed_keywords(feed, attr, value), feed["id"]))
+            answer = f"{normalized[1:].title()} updated for {feed['title']}."
+        else:
+            value = " ".join(args).strip().strip("\"'")
+            set_global_keyword_setting(db, chat, key, value)
+            answer = f"{normalized[1:].title()} updated globally."
     elif (command == "/feeder" and len(args) == 3 and args[1].lower() in FEEDER_OPTIONS
           and args[2].lower() in ("on", "off")):
         feed = own_feed(db, chat, args[0])
@@ -828,7 +888,8 @@ def check_one_feed(sx, db, chats):
             key = item_keys(feed, item)[0]
             if db.execute("SELECT 1 FROM seen WHERE feed=? AND guid=?", (feed["id"], key)).fetchone():
                 continue
-            if not item_matches_keywords(feed, item):
+            global_settings = global_keyword_settings(db, feed["chat"])
+            if not item_matches_keywords(feed, item, global_settings):
                 db.execute("INSERT OR IGNORE INTO seen VALUES(?, ?)", (feed["id"], key))
                 continue
             send_article(sx, db, feed, item)
