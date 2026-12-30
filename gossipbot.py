@@ -757,14 +757,12 @@ class SimpleX:
         response = self.command(f"/_send @{chat} json {json.dumps([message])}")
         time.sleep(0.5)
         try:
-            item_id = response["chatItems"][0]["chatItem"]["meta"]["itemId"]
+            return response["chatItems"][0]["chatItem"]["meta"]["itemId"]
         except (KeyError, IndexError, TypeError):
-            item_id = None
-        if item_id is None:
-            raise RuntimeError(
-                f"SimpleX did not confirm delivery for chat {chat}; itemId is missing."
-            )
-        return item_id
+            # SimpleX can accept the send without returning a local item ID.
+            # Read receipts ("seen") are a separate, later status and are not
+            # required to confirm that the send command was accepted.
+            return None
 
     def reply(self, chat, text):
         for part in split_text(text):

@@ -148,13 +148,12 @@ class GossipBotTests(unittest.TestCase):
             1,
         )
 
-    def test_simplex_send_requires_item_id_confirmation(self):
+    def test_simplex_send_accepts_response_without_item_id(self):
         sx = object.__new__(gossipbot.SimpleX)
         sx.command = unittest.mock.Mock(return_value={"chatItems": []})
 
         with patch.object(gossipbot, "DRY_RUN", False):
-            with self.assertRaisesRegex(RuntimeError, "itemId is missing"):
-                sx.send(1, "test")
+            self.assertIsNone(sx.send(1, "test"))
 
     def test_seen_articles_are_bounded_per_feed(self):
         feed_id = gossipbot.add_feed(self.db, 1, "https://example.com/feed", "Test")
