@@ -27,7 +27,7 @@ The command menu is configured by `BOT_COMMANDS` in `gossipbot.py`.
 
 The final optional mode in `/sub` controls where article text comes from:
 
-- **RSS** (no mode): use the title, description, and links supplied by the feed.
+- **RSS** (or empty): use the title, description, and links supplied by the feed.
 - **website**: open the article URL and extract the main article text.
 - **alert**: send a compact alert containing title, source, date, and link, without article body text.
 
