@@ -72,7 +72,7 @@ proot-distro login debian
 simplex-chat -p 5225
 ```
 
-In session 2, download and start the bot:
+Before running the commands below, follow the [safe update procedure](#updating-the-bot-safely). In session 2, download and start the bot:
 
 ```bash
 proot-distro login debian
@@ -83,6 +83,34 @@ python3 gossipbot.py
 ```
 
 The first run is deliberately a dry run in the source file. In a dry run, the bot prints outgoing messages and does not save subscriptions or send real messages. The commands above switch it to normal operation before starting it.
+
+## Updating the bot safely
+
+Always stop both running processes before updating `gossipbot.py`. Do not replace the script or database while an older bot or SimpleX Chat process is still running.
+
+1. In the bot session, press `Ctrl+C` and wait until the bot exits.
+2. In the SimpleX Chat session, press `Ctrl+C` and wait until `simplex-chat` exits.
+3. Leave Debian with `exit` in both sessions.
+4. Open two fresh Termux sessions.
+5. Start SimpleX Chat in session 1:
+
+   ```bash
+   termux-wake-lock
+   proot-distro login debian
+   simplex-chat -p 5225
+   ```
+
+6. In session 2, download and start the updated bot:
+
+   ```bash
+   proot-distro login debian
+   cd ~
+   curl -fsSL https://raw.githubusercontent.com/summoner001/GossipBot/refs/heads/main/gossipbot.py -o gossipbot.py
+   sed -i 's/^DRY_RUN = True/DRY_RUN = False/' gossipbot.py
+   python3 gossipbot.py
+   ```
+
+Do not start a second bot instance while the first instance is still running.
 
 To start an already downloaded bot without updating:
 
@@ -111,7 +139,15 @@ Subscriptions and seen article IDs are stored in the `rssbot_data/bot.db` SQLite
 
 Do not delete `rssbot_data` unless you intend to lose subscriptions and article history. Keep the database and the bot address private. Anyone who obtains the bot address may be able to connect and create subscriptions.
 
-The bot keeps only the last successfully delivered article ID per feed by default. It queues articles for retry if SimpleX/SMP sending fails. `MAX_PENDING_PER_FEED` can be any positive value; the default is 100 pending articles per feed. Setting it to `0` keeps every pending article until delivery. When the limit is exceeded, the oldest queued article is dropped and, after connectivity returns, the bot sends one warning stating how many articles were skipped before delivering the remaining queued articles. After the queue drains, only the last delivered article marker remains. An administrator may stop the bot and manually delete `rssbot_data/bot.db`; the next start automatically creates an empty database.
+The bot keeps only the last successfully delivered article ID per feed by default. It queues articles for retry if SimpleX/SMP sending fails. `MAX_PENDING_PER_FEED` can be any positive value; the default is 100 pending articles per feed. Setting it to `0` keeps every pending article until delivery. When the limit is exceeded, the oldest queued article is dropped and, after connectivity returns, the bot sends one warning stating how many articles were skipped before delivering the remaining queued articles. After the queue drains, only the last delivered article marker remains.
+
+To delete the database safely, stop both the bot and SimpleX Chat with `Ctrl+C`, leave both Debian sessions, and confirm that no old `gossipbot.py` or `simplex-chat` process remains. Then remove the database files:
+
+```bash
+rm -f ~/rssbot_data/bot.db ~/rssbot_data/bot.db-wal ~/rssbot_data/bot.db-shm
+```
+
+Start SimpleX Chat and the bot again in the normal two-session order. The bot's next start automatically creates a new, empty `bot.db`. This removes all feeds, settings, article IDs, and pending articles. Do not start the bot again until every older process and database connection has stopped.
 
 Feed downloads are restricted to public HTTP(S) addresses. The bot rejects private, loopback, link-local, multicast, and other non-global addresses to avoid using the bot as a tool for reaching the phone or a local network.
 
