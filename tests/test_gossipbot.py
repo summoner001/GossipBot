@@ -124,6 +124,37 @@ class GossipBotTests(unittest.TestCase):
             ["article-1"],
         )
 
+    def test_pending_article_waits_for_ready_chat(self):
+        feed_id = gossipbot.add_feed(self.db, 1, "https://example.com/feed", "Test")
+        feed = self.db.execute("SELECT * FROM feeds WHERE id=?", (feed_id,)).fetchone()
+        item = {
+            "guid": "article-1",
+            "title": "Article 1",
+            "link": "https://example.com/article-1",
+            "body": "",
+            "date": None,
+            "media": [],
+            "tags": [],
+        }
+        gossipbot.queue_article(self.db, feed, item)
+
+        with self.assertRaisesRegex(RuntimeError, "not ready for SMP delivery"):
+            gossipbot.send_pending_article(FakeSimpleX(), self.db, ready_chats=set())
+
+        self.assertEqual(
+            self.db.execute(
+                "SELECT COUNT(*) FROM pending_articles WHERE feed=?", (feed_id,)
+            ).fetchone()[0],
+            1,
+        )
+
+    def test_simplex_send_accepts_response_without_item_id(self):
+        sx = object.__new__(gossipbot.SimpleX)
+        sx.command = unittest.mock.Mock(return_value={"chatItems": []})
+
+        with patch.object(gossipbot, "DRY_RUN", False):
+            self.assertIsNone(sx.send(1, "test"))
+
     def test_seen_articles_are_bounded_per_feed(self):
         feed_id = gossipbot.add_feed(self.db, 1, "https://example.com/feed", "Test")
         for index in range(gossipbot.MAX_SEEN_PER_FEED + 5):

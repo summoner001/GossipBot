@@ -435,7 +435,7 @@ def queue_article(db, feed, item):
     return True
 
 
-def send_pending_article(sx, db):
+def send_pending_article(sx, db, ready_chats=None):
     """Sends at most one queued article. Pending rows remain if sending fails."""
     pending = db.execute("""
         SELECT p.rowid AS pending_rowid, p.feed, p.guid, p.item
@@ -446,6 +446,10 @@ def send_pending_article(sx, db):
     if not pending:
         return False
     feed = db.execute("SELECT * FROM feeds WHERE id=?", (pending["feed"],)).fetchone()
+    if ready_chats is not None and feed["chat"] not in ready_chats:
+        raise RuntimeError(
+            f"Chat {feed['chat']} is not ready for SMP delivery; article remains pending."
+        )
     item = json.loads(pending["item"])
     if item.get("date"):
         item["date"] = datetime.fromisoformat(item["date"])
@@ -754,7 +758,10 @@ class SimpleX:
         time.sleep(0.5)
         try:
             return response["chatItems"][0]["chatItem"]["meta"]["itemId"]
-        except (KeyError, IndexError):
+        except (KeyError, IndexError, TypeError):
+            # SimpleX can accept the send without returning a local item ID.
+            # Read receipts ("seen") are a separate, later status and are not
+            # required to confirm that the send command was accepted.
             return None
 
     def reply(self, chat, text):
@@ -1065,7 +1072,7 @@ def check_one_feed(sx, db, chats):
                 db.execute("INSERT OR IGNORE INTO seen VALUES(?, ?)", (feed["id"], key))
                 continue
             queue_article(db, feed, item)
-            send_pending_article(sx, db)
+            send_pending_article(sx, db, chats)
         prune_seen_articles(db, feed["id"])
         db.execute("UPDATE feeds SET error=NULL WHERE id=?", (feed["id"],))
     except (ValueError, OSError, ET.ParseError, EOFError, RuntimeError, HTTPException) as error:
@@ -1110,7 +1117,7 @@ def main():
                     last_chat_check = 0
                 handle_event(sx, db, event, pending_files)
             else:
-                if not send_pending_article(sx, db):
+                if not send_pending_article(sx, db, chats):
                     check_one_feed(sx, db, chats)
         except (OSError, websocket.WebSocketException) as error:
             print(f"Connection error: {error}. Is 'simplex-chat -p 5225' running?")
