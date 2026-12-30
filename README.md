@@ -106,6 +106,12 @@ pkill simplex-chat                   # only if Ctrl+C does not stop SimpleX
 - Turn off battery optimization for Termux, otherwise Android may stop the bot.
 - Subscriptions are stored in `~/rssbot_data`. Do not delete this folder.
 
+## Adatbázis és újrapróbálás
+
+A bot alapértelmezetten csak az utolsó kézbesített cikkazonosítót őrzi meg feedenként. Ha az SMP/SimpleX küldés ideiglenesen nem működik, a cikk várólistára kerül, és a bot újraindítás után is újrapróbálja. A `gossipbot.py` tetején a `MAX_PENDING_PER_FEED` tetszőleges pozitív érték lehet; alapértelmezés szerint 100 függő cikket tart meg feedenként. `0` esetén minden függő cikket megőriz a kézbesítésig. A korlát túllépésekor a legrégebbi cikk törlődik, és a bot a kapcsolat helyreállása után egyszer figyelmeztetést küld a kimaradt cikkek számáról, majd továbbítja a megmaradtakat. A várólista kiürülése után ismét csak az utolsó kézbesített cikk jelzője marad.
+
+A rendszergazda kézzel törölheti a botot megállítása után a `rssbot_data/bot.db` fájlt, beleértve szükség esetén a `-wal` és `-shm` SQLite mellékfájlokat is. A következő indítás automatikusan új, üres adatbázist hoz létre.
+
 ## Security
 
 - Anyone who has the bot address can connect and add feeds.

@@ -111,6 +111,8 @@ Subscriptions and seen article IDs are stored in the `rssbot_data/bot.db` SQLite
 
 Do not delete `rssbot_data` unless you intend to lose subscriptions and article history. Keep the database and the bot address private. Anyone who obtains the bot address may be able to connect and create subscriptions.
 
+The bot keeps only the last successfully delivered article ID per feed by default. It queues articles for retry if SimpleX/SMP sending fails. `MAX_PENDING_PER_FEED` can be any positive value; the default is 100 pending articles per feed. Setting it to `0` keeps every pending article until delivery. When the limit is exceeded, the oldest queued article is dropped and, after connectivity returns, the bot sends one warning stating how many articles were skipped before delivering the remaining queued articles. After the queue drains, only the last delivered article marker remains. An administrator may stop the bot and manually delete `rssbot_data/bot.db`; the next start automatically creates an empty database.
+
 Feed downloads are restricted to public HTTP(S) addresses. The bot rejects private, loopback, link-local, multicast, and other non-global addresses to avoid using the bot as a tool for reaching the phone or a local network.
 
 ## Troubleshooting
