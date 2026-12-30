@@ -65,7 +65,7 @@ BOT_COMMANDS = ("'Help':/help,'Subscribe':/'sub <link> <name>','Unsubscribe':/'u
                 "'Import OPML':/import,'Export OPML':/export,'New chat':/new")
 # ------------------------------------------
 
-HELP = """🤖 *gossipbot*
+HELP = """*gossipbot*
 
 /sub <link> [name] [rss|website|alert] - Subscribe
 /unsub <ID> - Unsubscribe
@@ -447,7 +447,7 @@ def import_opml(db, chat, data):
     answer = (f"Import done: {added} new, {updated} updated, {skipped} skipped. "
               "Articles will arrive gradually.")
     if conflicts:
-        answer += "\n\n⚠️ Both website and alert are set for these feeds. They are paused, choose one:"
+        answer += "\n\nBoth website and alert are set for these feeds. They are paused; choose one:"
         for name, url in conflicts:
             answer += f"\n\n{name}\n/'sub {url} website'\n/'sub {url} alert'"
     return answer
@@ -591,7 +591,7 @@ def list_feeds(db, chat):
     for row in rows:
         shown = "website" if row["mode"] == "full" else row["mode"]
         mode = f" [{shown}]" if shown else ""
-        error = " ⚠️ " + row["error"] if row["error"] else ""
+        error = " Error: " + row["error"] if row["error"] else ""
         lines.append(f"{row['id']} – {row['title']}{mode}{error}")
     return "\n".join(lines)
 
@@ -608,7 +608,7 @@ def handle_command(sx, db, chat, text):
     if command == "/sub" and args:
         url, rest, mode = args[0], args[1:], None
         if {"full", "alert"} <= {read_mode(word) for word in rest[-2:]}:
-            sx.reply(chat, "⚠️ website and alert cannot be used together. Send /sub again with only one of them.")
+            sx.reply(chat, "Website and alert cannot be used together. Send /sub again with only one of them.")
             return
         if rest and read_mode(rest[-1]) is not None:
             mode = read_mode(rest.pop())
@@ -619,15 +619,15 @@ def handle_command(sx, db, chat, text):
         if old:
             db.execute("UPDATE feeds SET title=?, mode=? WHERE id=?",
                        (name or old["title"], old["mode"] if mode is None else mode, old["id"]))
-            answer = f"✏️ Updated, ID: {old['id']}"
+            answer = f"Updated, ID: {old['id']}"
         else:
             new_id = add_feed(db, chat, url, name or feed_title, mode or "")
-            answer = f"✅ Subscribed: {name or feed_title} (ID: {new_id})"
+            answer = f"Subscribed: {name or feed_title} (ID: {new_id})"
     elif command == "/unsub" and len(args) == 1:
         feed = own_feed(db, chat, args[0])
         db.execute("DELETE FROM seen WHERE feed=?", (feed["id"],))
         db.execute("DELETE FROM feeds WHERE id=?", (feed["id"],))
-        answer = f"🗑 Unsubscribed: {feed['title']}"
+        answer = f"Unsubscribed: {feed['title']}"
     elif command == "/import":
         answer = IMPORT_HELP
     elif command == "/list":
@@ -635,7 +635,7 @@ def handle_command(sx, db, chat, text):
     elif command == "/rename" and len(args) > 1:
         feed = own_feed(db, chat, args[0])
         db.execute("UPDATE feeds SET title=? WHERE id=?", (" ".join(args[1:]), feed["id"]))
-        answer = "✏️ Renamed."
+        answer = "Renamed."
     elif (command == "/feeder" and len(args) == 3 and args[1].lower() in FEEDER_OPTIONS
           and args[2].lower() in ("on", "off")):
         feed = own_feed(db, chat, args[0])
@@ -644,7 +644,7 @@ def handle_command(sx, db, chat, text):
         # fresh=2: remember the current items again without sending them
         fresh = 2 if args[1].lower() == "altid" and not feed["fresh"] else feed["fresh"]
         db.execute("UPDATE feeds SET opml=?, fresh=? WHERE id=?", (json.dumps(data), fresh, feed["id"]))
-        answer = f"⚙️ {args[1]} is {args[2]} for {feed['title']}"
+        answer = f"{args[1]} is {args[2]} for {feed['title']}"
     elif command == "/export":
         if DRY_RUN:
             answer = "Export is skipped in DRY_RUN mode."
@@ -692,7 +692,7 @@ def handle_event(sx, db, event, pending_files):
                     sx.reply(chat, HELP)
             except (ValueError, OSError, ET.ParseError, RuntimeError) as error:
                 db.rollback()
-                sx.reply(chat, f"❌ Error: {error}")
+                sx.reply(chat, f"Error: {error}")
     elif kind == "rcvFileComplete":
         file_id = event["chatItem"]["chatItem"].get("file", {}).get("fileId")
         if file_id in pending_files:
@@ -703,7 +703,7 @@ def handle_event(sx, db, event, pending_files):
                 db.commit()
             except (ValueError, OSError, ET.ParseError) as error:
                 db.rollback()
-                answer = f"❌ Import failed: {error}"
+                answer = f"Import failed: {error}"
             sx.reply(chat, answer)
 
 
