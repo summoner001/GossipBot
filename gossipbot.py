@@ -61,6 +61,7 @@ ALERT_WORDS = 5                # used when an article has no title
 # Command menu in the SimpleX app: 'label':/'command <parameter>'
 BOT_COMMANDS = ("'Help':/help,'Subscribe':/'sub <link> <name>','Unsubscribe':/'unsub <ID>',"
                 "'My feeds':/list,'Rename':/'rename <ID> <name>',"
+                "'Whitelist':/'whitelist <ID> <keywords>','Blacklist':/'blacklist <ID> <keywords>',"
                 "'Feeder options':/'feeder <ID> <ogimages|altid> <on|off>',"
                 "'Import OPML':/import,'Export OPML':/export,'New chat':/new")
 # ------------------------------------------
@@ -71,6 +72,8 @@ HELP = """*gossipbot*
 /unsub <ID> - Unsubscribe
 /list - Subscriptions
 /rename <ID> <name> - Change the shown name
+/whitelist <ID> "keywords" - Send only matching articles
+/blacklist <ID> "keywords" - Skip matching articles
 /feeder <ID> ogimages|altid on|off - Feeder options
 /import - How to import an OPML file
 /export - Save your feeds as OPML
@@ -286,10 +289,12 @@ def parse_feed(data, base_url):
     for node in root.iter():
         if local(node) not in ("item", "entry"):
             continue
-        fields, link, media = {}, "", []
+        fields, link, media, tags = {}, "", [], []
         for child in node.iter():
             name = local(child)
             kind = child.get("type", "") + child.get("medium", "")
+            if name == "category":
+                tags.append(child.get("term") or (child.text or "").strip())
             if name == "thumbnail" or (name in ("enclosure", "content") and "image" in kind):
                 if child.get("url"):
                     media.append(urljoin(base_url, child.get("url")))
@@ -304,7 +309,8 @@ def parse_feed(data, base_url):
             continue
         body = fields.get("encoded") or fields.get("description") or fields.get("content") or fields.get("summary", "")
         date = parse_date(fields.get("pubDate") or fields.get("published") or fields.get("updated") or fields.get("date", ""))
-        items.append({"guid": guid, "title": fields.get("title", ""), "link": link, "body": body, "date": date, "media": media})
+        items.append({"guid": guid, "title": fields.get("title", ""), "link": link, "body": body,
+                      "date": date, "media": media, "tags": [tag for tag in tags if tag]})
     items.reverse()
     items.sort(key=lambda i: i["date"] or datetime.min.replace(tzinfo=timezone.utc))
     return feed_title.strip(), items
@@ -364,8 +370,8 @@ def add_feed(db, chat, url, title=None, mode=""):
     return cursor.lastrowid
 
 
-FEEDER_NS = "https://nononsenseapps.com/feeder"
 FEEDER_OPTIONS = {"ogimages": "fetchOgImages", "altid": "alternateId"}
+KEYWORD_ATTRS = ("WhitelistKeywords", "BlacklistKeywords")
 
 
 def settings(feed):
@@ -374,6 +380,23 @@ def settings(feed):
     data.setdefault("attrs", {})
     data.setdefault("folder", "")
     return data
+
+
+def keyword_list(value):
+    """Returns normalized comma-separated keywords."""
+    return [word.strip().casefold() for word in (value or "").split(",") if word.strip()]
+
+
+def item_matches_keywords(feed, item):
+    """Returns whether an item passes the feed's blacklist and whitelist."""
+    attrs = settings(feed)["attrs"]
+    whitelist = keyword_list(attrs.get("WhitelistKeywords"))
+    blacklist = keyword_list(attrs.get("BlacklistKeywords") or attrs.get("BlackistKeywords"))
+    tags = " ".join(item.get("tags", []))
+    text = f"{item.get('title', '')}\n{tags}\n{html_to_text(item.get('body', ''), base_url=item.get('link', ''))}".casefold()
+    if any(keyword in text for keyword in blacklist):
+        return False
+    return not whitelist or any(keyword in text for keyword in whitelist)
 
 
 def item_keys(feed, item):
@@ -415,8 +438,10 @@ def import_opml(db, chat, data):
             if not url:
                 walk(outline, path + [name])
                 continue
-            attrs = {key.split("}")[1]: value for key, value in outline.attrib.items()
-                     if key.startswith("{" + FEEDER_NS + "}")}
+            attrs = {}
+            for key, value in outline.attrib.items():
+                local_name = key.split("}", 1)[1] if "}" in key else key.split(":", 1)[-1]
+                attrs[local_name] = value
             stored = json.dumps({"attrs": attrs, "folder": " / ".join(path)})
             full = attrs.get("fullTextByDefault") == "true"
             mode = outline.get("gossipMode") or ("full" if full else "")
@@ -459,12 +484,16 @@ def export_opml(db, chat):
         data = settings(feed)
         attrs = dict(data["attrs"])
         attrs["fullTextByDefault"] = "true" if feed["mode"] in ("full", "choose") else "false"
-        line = "<outline " + " ".join(f"feeder:{key}={quoteattr(value)}" for key, value in attrs.items())
+        line = "<outline " + " ".join(
+            f"{'GossipBot' if key in KEYWORD_ATTRS or key == 'BlackistKeywords' else 'feeder'}:"
+            f"{key}={quoteattr(value)}" for key, value in attrs.items()
+        )
         line += (f' gossipMode={quoteattr("alert" if feed["mode"] == "choose" else feed["mode"])} type="rss" title={quoteattr(feed["title"])} '
                  f'text={quoteattr(feed["title"])} xmlUrl={quoteattr(feed["url"])}/>')
         folders.setdefault(data["folder"], []).append(line)
     out = ['<?xml version="1.0" encoding="UTF-8"?>',
-           f'<opml version="1.1" xmlns:feeder="{FEEDER_NS}">', "<body>"]
+           '<opml version="1.1" xmlns:feeder="urn:gossipbot:feeder" '
+           'xmlns:GossipBot="urn:gossipbot">', "<body>"]
     for folder, lines in folders.items():
         if folder:
             out.append(f"<outline title={quoteattr(folder)} text={quoteattr(folder)}>")
@@ -602,6 +631,12 @@ def read_mode(word):
             "rss": "", "normal": ""}.get(word.lower())
 
 
+def set_feed_keywords(feed, attr, value):
+    data = settings(feed)
+    data["attrs"][attr] = value
+    return json.dumps(data)
+
+
 def handle_command(sx, db, chat, text):
     words = text.split()
     command, args = words[0].lower(), words[1:]
@@ -636,6 +671,12 @@ def handle_command(sx, db, chat, text):
         feed = own_feed(db, chat, args[0])
         db.execute("UPDATE feeds SET title=? WHERE id=?", (" ".join(args[1:]), feed["id"]))
         answer = "Renamed."
+    elif command in ("/whitelist", "/blacklist") and len(args) >= 2:
+        feed = own_feed(db, chat, args[0])
+        attr = "WhitelistKeywords" if command == "/whitelist" else "BlacklistKeywords"
+        value = " ".join(args[1:]).strip().strip("\"'")
+        db.execute("UPDATE feeds SET opml=? WHERE id=?", (set_feed_keywords(feed, attr, value), feed["id"]))
+        answer = f"{command[1:].title()} updated for {feed['title']}."
     elif (command == "/feeder" and len(args) == 3 and args[1].lower() in FEEDER_OPTIONS
           and args[2].lower() in ("on", "off")):
         feed = own_feed(db, chat, args[0])
@@ -786,6 +827,9 @@ def check_one_feed(sx, db, chats):
         for item in items:
             key = item_keys(feed, item)[0]
             if db.execute("SELECT 1 FROM seen WHERE feed=? AND guid=?", (feed["id"], key)).fetchone():
+                continue
+            if not item_matches_keywords(feed, item):
+                db.execute("INSERT OR IGNORE INTO seen VALUES(?, ?)", (feed["id"], key))
                 continue
             send_article(sx, db, feed, item)
             db.execute("INSERT OR IGNORE INTO seen VALUES(?, ?)", (feed["id"], key))
