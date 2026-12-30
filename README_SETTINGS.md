@@ -54,6 +54,8 @@ Changing `FEED_CHECK_SECONDS` does not instantly rewrite every feed's existing s
 
 The bot checks ready SimpleX chats approximately every 30 seconds. Feed errors are stored in the database and printed to the terminal; the feed is retried according to its scheduled check.
 
+Feed cleanup does not change `FEED_CHECK_SECONDS`: `/unsub ALL` removes all subscriptions in the current chat, while `/clearall` also removes that chat's global keyword settings and folders. Neither command affects another chat.
+
 ## Data and privacy
 
 Subscriptions and seen article IDs are stored in `rssbot_data/bot.db`. OPML imports are stored temporarily under `rssbot_data/in`, exports under `rssbot_data/out`, and downloaded pictures under `rssbot_data/img`.

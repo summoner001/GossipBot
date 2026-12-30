@@ -11,6 +11,7 @@ The command menu is configured by `BOT_COMMANDS` in `gossipbot.py`.
 | `/sub <link> [name] [rss\|website\|alert]` | Subscribes to an RSS/Atom feed or website feed. The optional name is the label shown in `/list`. |
 | `/sub <ID> [rss\|website\|alert]` | Changes the text mode of an existing subscription. |
 | `/unsub <ID>` | Removes a subscription, its remembered article IDs, and its feed-level whitelist/blacklist settings. |
+| `/unsub ALL` | Removes every subscription in the current chat, including remembered article IDs and feed-level whitelist/blacklist settings. Global whitelist/blacklist keywords are kept. |
 | `/list` | Lists subscriptions, IDs, modes, and keyword settings for the current chat. |
 | `/rename <ID> <name>` | Changes the displayed name of a subscription. |
 | `/whitelist [ID] "keywords"` | Sends only articles matching at least one keyword. With no ID, it applies globally all feeds. |
@@ -20,8 +21,11 @@ The command menu is configured by `BOT_COMMANDS` in `gossipbot.py`.
 | `/feeder <ID> ogimages\|altid on\|off` | Enables or disables a feeder option for one feed. |
 | `/import` | Explains how to attach and import an OPML file. |
 | `/export` | Creates an OPML file containing the current chat's subscriptions and keyword settings. |
+| `/clearall` | Deletes all data for the current chat: subscriptions, remembered article IDs, folders, and global whitelist/blacklist keywords. Other chats are not affected. |
 | `/new` | Generates a one-time SimpleX link for a separate new chat. |
 | `/help` | Displays the built-in bot help. |
+
+`/unsub ALL` replies that the feed list is empty and explains that global whitelist/blacklist keywords remain. Use `/clearall` to remove all data for only the current chat. The SQLite database file remains on disk, but the chat's stored rows are deleted.
 
 ## Subscription modes
 
