@@ -17,6 +17,7 @@ ASSUMPTIONS:
 import base64
 
 import gzip
+import hashlib
 import io
 import ipaddress
 import json
@@ -33,7 +34,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from http.client import HTTPException
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 from xml.sax.saxutils import quoteattr
 
 try:
@@ -48,20 +49,21 @@ except ImportError:
     print("Pillow is not installed, images are sent as links. Run: apt install python3-pil")
 
 # ---------------- Settings ----------------
-DRY_RUN = True
-WS_URL = "ws://127.0.0.1:5225"
-DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rssbot_data")  # no spaces
-FIRST_ITEMS = 2
-FEED_CHECK_SECONDS = 900
-MAX_FEEDS_PER_CHAT = 100
-MAX_SEEN_PER_FEED = 1
-MAX_PENDING_PER_FEED = 100  # 0: keep pending articles until they are delivered
-MAX_MESSAGE_CHARS = 4000
-MAX_PARTS = 15
-MAX_DOWNLOAD_BYTES = 5_000_000
-MAX_IMAGES = 4                 # pictures per article
-IMAGE_KEEP_SECONDS = 2 * 86400  # downloaded pictures are removed after this
-ALERT_WORDS = 5                # used when an article has no title
+DRY_RUN = True                  # Test mode: sends no messages and does not write a persistent database.
+WS_URL = "ws://127.0.0.1:5225"  # SimpleX Chat WebSocket connection address.
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rssbot_data")  # Database and image directory; must not contain spaces.
+FIRST_ITEMS = 2                 # Number of items sent initially when subscribing to a new feed.
+FEED_CHECK_SECONDS = 900        # Seconds to wait before checking a feed again.
+MAX_FEEDS_PER_CHAT = 100        # Maximum number of feeds that one chat can subscribe to.
+MAX_ARTICLE_KEYS_PER_FEED = 2000  # Maximum duplicate-detection keys stored per feed.
+ARTICLE_KEY_RETENTION_DAYS = 90  # Number of days duplicate-detection keys are retained.
+MAX_PENDING_PER_FEED = 100      # Maximum queued articles per feed; 0 keeps pending articles without a limit.
+MAX_MESSAGE_CHARS = 4000        # Maximum character count in one message.
+MAX_PARTS = 15                  # Maximum number of message parts used to split one article.
+MAX_DOWNLOAD_BYTES = 5_000_000  # Maximum download size in bytes for a feed or web page.
+MAX_IMAGES = 4                  # Maximum number of images sent from one article.
+IMAGE_KEEP_SECONDS = 2 * 86400  # Number of seconds downloaded images are kept.
+ALERT_WORDS = 5                 # Number of leading words used as the title when an article has no title.
 # Command menu in the SimpleX app: 'label':/'command <parameter>'
 BOT_COMMANDS = ("'Help':/help,'Subscribe':/'sub <link> <name>','Unsubscribe':/'unsub <ID>',"
                 "'My feeds':/list,'Rename':/'rename <ID> <name>',"
@@ -358,7 +360,10 @@ def open_database():
         CREATE TABLE IF NOT EXISTS feeds(id INTEGER PRIMARY KEY AUTOINCREMENT,
             chat INTEGER, url TEXT, title TEXT, folder INTEGER, full INTEGER DEFAULT 0,
             fresh INTEGER DEFAULT 1, next_check REAL DEFAULT 0, error TEXT, UNIQUE(chat, url));
-        CREATE TABLE IF NOT EXISTS seen(feed INTEGER, guid TEXT, UNIQUE(feed, guid));
+        CREATE TABLE IF NOT EXISTS article_keys(feed INTEGER, identifier TEXT,
+            stored_at REAL DEFAULT (strftime('%s', 'now')), UNIQUE(feed, identifier));
+        CREATE TABLE IF NOT EXISTS article_versions(feed INTEGER, identity TEXT,
+            fingerprint TEXT, UNIQUE(feed, identity));
         CREATE TABLE IF NOT EXISTS pending_articles(feed INTEGER, guid TEXT, item TEXT,
             queued_at REAL DEFAULT 0, PRIMARY KEY(feed, guid));
         CREATE TABLE IF NOT EXISTS pending_drops(feed INTEGER PRIMARY KEY, count INTEGER DEFAULT 0);
@@ -372,23 +377,45 @@ def open_database():
     if "opml" not in [row["name"] for row in db.execute("PRAGMA table_info(feeds)")]:
         db.execute("ALTER TABLE feeds ADD COLUMN opml TEXT DEFAULT ''")
         db.commit()
-    prune_seen_articles(db)
+    tables = {row["name"] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "seen" in tables and "article_keys" not in tables:
+        db.execute("ALTER TABLE seen RENAME TO article_keys")
+        db.execute("ALTER TABLE article_keys RENAME COLUMN guid TO identifier")
+        db.execute("ALTER TABLE article_keys RENAME COLUMN seen_at TO stored_at")
+        db.commit()
+    elif "article_keys" in tables:
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(article_keys)")}
+        if "guid" in columns:
+            db.execute("ALTER TABLE article_keys RENAME COLUMN guid TO identifier")
+        if "seen_at" in columns:
+            db.execute("ALTER TABLE article_keys RENAME COLUMN seen_at TO stored_at")
+        db.commit()
+    if "stored_at" not in [row["name"] for row in db.execute("PRAGMA table_info(article_keys)")]:
+        db.execute("ALTER TABLE article_keys ADD COLUMN stored_at REAL DEFAULT 0")
+        db.execute("UPDATE article_keys SET stored_at=strftime('%s', 'now') WHERE stored_at=0")
+        db.commit()
+    prune_article_keys(db)
     return db
 
 
-def prune_seen_articles(db, feed_id=None):
-    """Keeps only the newest seen IDs for each feed."""
-    if not MAX_SEEN_PER_FEED:
-        return
+def prune_article_keys(db, feed_id=None):
+    """Keeps recent duplicate-detection keys, with a configurable per-feed cap."""
     feeds = [feed_id] if feed_id is not None else [
         row["id"] for row in db.execute("SELECT id FROM feeds")
     ]
+    cutoff = time.time() - ARTICLE_KEY_RETENTION_DAYS * 86400
     for current_feed in feeds:
-        db.execute(
-            "DELETE FROM seen WHERE feed=? AND rowid NOT IN "
-            "(SELECT rowid FROM seen WHERE feed=? ORDER BY rowid DESC LIMIT ?)",
-            (current_feed, current_feed, MAX_SEEN_PER_FEED),
-        )
+        if ARTICLE_KEY_RETENTION_DAYS:
+            db.execute(
+                "DELETE FROM article_keys WHERE feed=? AND stored_at<?",
+                (current_feed, cutoff),
+            )
+        if MAX_ARTICLE_KEYS_PER_FEED:
+            db.execute(
+                "DELETE FROM article_keys WHERE feed=? AND rowid NOT IN "
+                "(SELECT rowid FROM article_keys WHERE feed=? ORDER BY rowid DESC LIMIT ?)",
+                (current_feed, current_feed, MAX_ARTICLE_KEYS_PER_FEED),
+            )
 
 
 def prune_pending_articles(db, feed_id):
@@ -417,11 +444,9 @@ def prune_pending_articles(db, feed_id):
 
 def queue_article(db, feed, item):
     """Queues an article before sending, so failures can be retried after restart."""
-    key = item_keys(feed, item)[0]
-    if db.execute(
-        "SELECT 1 FROM seen WHERE feed=? AND guid=?", (feed["id"], key)
-    ).fetchone():
+    if item_is_remembered(db, feed["id"], item):
         return False
+    key = item_keys(feed, item)[0]
     stored_item = dict(item)
     if stored_item.get("date") is not None:
         stored_item["date"] = stored_item["date"].isoformat()
@@ -467,9 +492,8 @@ def send_pending_article(sx, db, ready_chats=None):
         db.commit()
     send_article(sx, db, feed, item)
     db.execute("DELETE FROM pending_articles WHERE rowid=?", (pending["pending_rowid"],))
-    db.execute("INSERT OR IGNORE INTO seen(feed, guid) VALUES(?, ?)",
-               (pending["feed"], pending["guid"]))
-    prune_seen_articles(db, pending["feed"])
+    remember_item(db, pending["feed"], item)
+    prune_article_keys(db, pending["feed"])
     db.commit()
     return True
 
@@ -545,11 +569,107 @@ def item_matches_keywords(feed, item, global_settings=None):
     return all(any(keyword in text for keyword in whitelist) for whitelist in whitelist_groups)
 
 
+def canonical_url(url):
+    """Returns a stable URL key, removing fragments and common tracking fields."""
+    if not url:
+        return ""
+    parts = urlparse(url)
+    host = (parts.hostname or "").lower()
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    if parts.username or parts.password:
+        return ""
+    query = [
+        (key, value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        if not key.casefold().startswith(("utm_", "fbclid"))
+    ]
+    query.sort()
+    path = parts.path or "/"
+    return parts._replace(
+        scheme=parts.scheme.lower(),
+        netloc=host,
+        path=path,
+        params="",
+        query=urlencode(query),
+        fragment="",
+    ).geturl()
+
+
 def item_keys(feed, item):
     """Ids under which an item is remembered. Feeder's alternateId uses link and title."""
     if settings(feed)["attrs"].get("alternateId") == "true":
         return [item["link"] + "\n" + item["title"]]
-    return [item["guid"]]
+    link = canonical_url(item.get("link", ""))
+    title = " ".join(item.get("title", "").split()).casefold()
+    content_hash = hashlib.sha256(f"{title}\n{link}".encode("utf-8")).hexdigest()
+    keys = [item["guid"]]
+    if link:
+        keys.append(f"url:{link}")
+    keys.append(f"hash:{content_hash}")
+    return keys
+
+
+def item_is_remembered(db, feed_id, item):
+    """Checks stored duplicate-detection keys and pending rows."""
+    feed = db.execute("SELECT * FROM feeds WHERE id=?", (feed_id,)).fetchone()
+    keys = set(item_keys(feed, item))
+    if db.execute(
+        "SELECT 1 FROM article_keys WHERE feed=? AND identifier IN ({}) LIMIT 1".format(
+            ",".join("?" * len(keys))
+        ),
+        (feed_id, *keys),
+    ).fetchone():
+        return True
+    for row in db.execute(
+        "SELECT item FROM pending_articles WHERE feed=?", (feed_id,)
+    ).fetchall():
+        pending = json.loads(row["item"])
+        if pending.get("date"):
+            pending["date"] = datetime.fromisoformat(pending["date"])
+        if keys.intersection(item_keys(feed, pending)):
+            return True
+    return False
+
+
+def item_fingerprint(item):
+    """Builds a content fingerprint used to recognise changed articles."""
+    title = " ".join(item.get("title", "").split()).casefold()
+    link = canonical_url(item.get("link", ""))
+    body = " ".join(html_to_text(item.get("body", ""), base_url=item.get("link", "")).split())
+    date = item.get("date")
+    date_text = date.isoformat() if date else ""
+    return hashlib.sha256(
+        f"{title}\n{link}\n{date_text}\n{body}".encode("utf-8")
+    ).hexdigest()
+
+
+def item_identity(item):
+    """Uses the canonical URL as the version identity, falling back to GUID."""
+    return f"url:{canonical_url(item.get('link', ''))}" if item.get("link") else item.get("guid", "")
+
+
+def item_is_updated(db, feed_id, item):
+    """Returns True only when a previously seen article has changed."""
+    row = db.execute(
+        "SELECT fingerprint FROM article_versions WHERE feed=? AND identity=?",
+        (feed_id, item_identity(item)),
+    ).fetchone()
+    return bool(row and row["fingerprint"] != item_fingerprint(item))
+
+
+def remember_item(db, feed_id, item):
+    """Stores every stable identifier for an item."""
+    feed = db.execute("SELECT * FROM feeds WHERE id=?", (feed_id,)).fetchone()
+    db.executemany(
+        "INSERT OR IGNORE INTO article_keys(feed, identifier) VALUES(?, ?)",
+        [(feed_id, key) for key in item_keys(feed, item)],
+    )
+    db.execute(
+        "INSERT INTO article_versions(feed, identity, fingerprint) VALUES(?, ?, ?) "
+        "ON CONFLICT(feed, identity) DO UPDATE SET fingerprint=excluded.fingerprint",
+        (feed_id, item_identity(item), item_fingerprint(item)),
+    )
 
 
 def og_image(link):
@@ -866,7 +986,7 @@ def handle_command(sx, db, chat, text):
             answer = f"Subscribed: {name or feed_title} (ID: {new_id})"
     elif command == "/unsub" and len(args) == 1:
         if args[0].lower() == "all":
-            db.execute("DELETE FROM seen WHERE feed IN (SELECT id FROM feeds WHERE chat=?)", (chat,))
+            db.execute("DELETE FROM article_keys WHERE feed IN (SELECT id FROM feeds WHERE chat=?)", (chat,))
             db.execute("DELETE FROM pending_articles WHERE feed IN "
                        "(SELECT id FROM feeds WHERE chat=?)", (chat,))
             db.execute("DELETE FROM feeds WHERE chat=?", (chat,))
@@ -875,12 +995,12 @@ def handle_command(sx, db, chat, text):
                       "You can delete these white/blacklist with /clearall.")
         else:
             feed = own_feed(db, chat, args[0])
-            db.execute("DELETE FROM seen WHERE feed=?", (feed["id"],))
+            db.execute("DELETE FROM article_keys WHERE feed=?", (feed["id"],))
             db.execute("DELETE FROM pending_articles WHERE feed=?", (feed["id"],))
             db.execute("DELETE FROM feeds WHERE id=?", (feed["id"],))
             answer = f"Unsubscribed: {feed['title']}"
     elif command == "/clearall":
-        db.execute("DELETE FROM seen WHERE feed IN (SELECT id FROM feeds WHERE chat=?)", (chat,))
+        db.execute("DELETE FROM article_keys WHERE feed IN (SELECT id FROM feeds WHERE chat=?)", (chat,))
         db.execute("DELETE FROM pending_articles WHERE feed IN "
                    "(SELECT id FROM feeds WHERE chat=?)", (chat,))
         db.execute("DELETE FROM feeds WHERE chat=?", (chat,))
@@ -1000,6 +1120,8 @@ def send_article(sx, db, feed, item):
     if feed["mode"] == "alert":
         lines += [f"**Name:** {feed['title']}", f"**Date:** {date}",
                   f"**Link:** {format_url('Jump to article', item['link'])}"]
+        if item.get("updated"):
+            lines.append("!2 Updated!")
         sx.send(feed["chat"], "\n".join(lines))
         return
 
@@ -1025,7 +1147,10 @@ def send_article(sx, db, feed, item):
         else:
             image_links.append(format_url("image", url))
     lines += [f"**Name:** {feed['title']}", f"**Date:** {date}",
-              f"**Link:** {format_url('Jump to article', item['link'])}", ""]
+              f"**Link:** {format_url('Jump to article', item['link'])}"]
+    if item.get("updated"):
+        lines.append("!2 Updated!")
+    lines.append("")
     message = "\n".join(lines) + "\n" + "\n\n".join([text] + image_links)
     parts = split_text(message.strip())
     if len(parts) > MAX_PARTS:
@@ -1061,31 +1186,33 @@ def check_one_feed(sx, db, chats):
             keep = 0 if feed["fresh"] == 2 else FIRST_ITEMS
             old_items = items if feed["fresh"] == 2 else items[:-keep] if keep else items
             for item in old_items:
-                for key in item_keys(feed, item):
-                    db.execute("INSERT OR IGNORE INTO seen VALUES(?, ?)", (feed["id"], key))
+                remember_item(db, feed["id"], item)
             db.execute("UPDATE feeds SET fresh=0 WHERE id=?", (feed["id"],))
         start_index = 0
         if not was_fresh:
-            seen_keys = {
-                row["guid"]
-                for row in db.execute(
-                    "SELECT guid FROM seen WHERE feed=?", (feed["id"],)
-                )
-            }
-            for index, item in enumerate(items):
-                if item_keys(feed, item)[0] in seen_keys:
-                    start_index = index + 1
+            seen_indexes = [
+                index
+                for index, item in enumerate(items)
+                if item_is_remembered(db, feed["id"], item)
+            ]
+            if seen_indexes:
+                start_index = seen_indexes[-1] + 1
+                for index in range(start_index):
+                    if item_is_updated(db, feed["id"], items[index]):
+                        start_index = index
+                        break
         for item in items[start_index:]:
-            key = item_keys(feed, item)[0]
-            if db.execute("SELECT 1 FROM seen WHERE feed=? AND guid=?", (feed["id"], key)).fetchone():
+            updated = item_is_updated(db, feed["id"], item)
+            if item_is_remembered(db, feed["id"], item) and not updated:
                 continue
+            item["updated"] = updated
             global_settings = global_keyword_settings(db, feed["chat"])
             if not item_matches_keywords(feed, item, global_settings):
-                db.execute("INSERT OR IGNORE INTO seen VALUES(?, ?)", (feed["id"], key))
+                remember_item(db, feed["id"], item)
                 continue
             queue_article(db, feed, item)
             send_pending_article(sx, db, chats)
-        prune_seen_articles(db, feed["id"])
+        prune_article_keys(db, feed["id"])
         db.execute("UPDATE feeds SET error=NULL WHERE id=?", (feed["id"],))
     except (ValueError, OSError, ET.ParseError, EOFError, RuntimeError, HTTPException) as error:
         print(f"Feed error ({feed['url']}): {error}")
