@@ -1,4 +1,5 @@
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -79,7 +80,7 @@ class GossipBotTests(unittest.TestCase):
             self.db.execute("SELECT * FROM feeds WHERE id=?", (feed_id,)).fetchone()
         )
         self.assertEqual(
-            self.db.execute("SELECT * FROM seen WHERE feed=?", (feed_id,)).fetchall(),
+            self.db.execute("SELECT * FROM article_keys WHERE feed=?", (feed_id,)).fetchall(),
             [],
         )
 
@@ -117,12 +118,15 @@ class GossipBotTests(unittest.TestCase):
             ).fetchone()[0],
             gossipbot.MAX_PENDING_PER_FEED - 1,
         )
-        self.assertEqual(
-            [row["guid"] for row in self.db.execute(
-                "SELECT guid FROM seen WHERE feed=?", (feed_id,)
-            ).fetchall()],
-            ["article-1"],
-        )
+        stored_keys = {
+            row["identifier"]
+            for row in self.db.execute(
+                "SELECT identifier FROM article_keys WHERE feed=?", (feed_id,)
+            ).fetchall()
+        }
+        self.assertIn("article-1", stored_keys)
+        self.assertTrue(any(key.startswith("url:") for key in stored_keys))
+        self.assertTrue(any(key.startswith("hash:") for key in stored_keys))
 
     def test_pending_article_waits_for_ready_chat(self):
         feed_id = gossipbot.add_feed(self.db, 1, "https://example.com/feed", "Test")
@@ -153,7 +157,7 @@ class GossipBotTests(unittest.TestCase):
         feed = self.db.execute("SELECT * FROM feeds WHERE id=?", (feed_id,)).fetchone()
         self.db.execute("UPDATE feeds SET fresh=0 WHERE id=?", (feed_id,))
         self.db.execute(
-            "INSERT INTO seen(feed, guid) VALUES(?, ?)", (feed_id, "middle")
+            "INSERT INTO article_keys(feed, identifier) VALUES(?, ?)", (feed_id, "middle")
         )
         self.db.commit()
         items = [
@@ -205,37 +209,120 @@ class GossipBotTests(unittest.TestCase):
         with patch.object(gossipbot, "DRY_RUN", False):
             self.assertIsNone(sx.send(1, "test"))
 
-    def test_seen_articles_are_bounded_per_feed(self):
+    def test_article_keys_are_bounded_per_feed(self):
         feed_id = gossipbot.add_feed(self.db, 1, "https://example.com/feed", "Test")
-        for index in range(gossipbot.MAX_SEEN_PER_FEED + 5):
+        for index in range(gossipbot.MAX_ARTICLE_KEYS_PER_FEED + 5):
             self.db.execute(
-                "INSERT INTO seen(feed, guid) VALUES(?, ?)", (feed_id, f"article-{index}")
+                "INSERT INTO article_keys(feed, identifier) VALUES(?, ?)", (feed_id, f"article-{index}")
             )
         self.db.commit()
 
-        gossipbot.prune_seen_articles(self.db, feed_id)
+        gossipbot.prune_article_keys(self.db, feed_id)
         self.db.commit()
 
         rows = self.db.execute(
-            "SELECT guid FROM seen WHERE feed=? ORDER BY guid", (feed_id,)
+            "SELECT identifier FROM article_keys WHERE feed=? ORDER BY identifier", (feed_id,)
         ).fetchall()
-        self.assertEqual(len(rows), gossipbot.MAX_SEEN_PER_FEED)
-        self.assertNotIn("article-0", [row["guid"] for row in rows])
+        self.assertEqual(len(rows), gossipbot.MAX_ARTICLE_KEYS_PER_FEED)
+        self.assertNotIn("article-0", [row["identifier"] for row in rows])
+
+    def test_updated_article_with_new_guid_is_not_queued_again(self):
+        feed_id = gossipbot.add_feed(self.db, 1, "https://example.com/feed", "Test")
+        feed = self.db.execute("SELECT * FROM feeds WHERE id=?", (feed_id,)).fetchone()
+        first = {
+            "guid": "old-guid",
+            "title": "Article",
+            "link": "https://Example.com/article?utm_source=feed#section",
+            "body": "",
+            "date": None,
+            "media": [],
+            "tags": [],
+        }
+        updated = dict(first, guid="new-guid")
+
+        self.assertTrue(gossipbot.queue_article(self.db, feed, first))
+        self.assertFalse(gossipbot.queue_article(self.db, feed, updated))
+
+    def test_canonical_url_and_content_hash_are_stable_keys(self):
+        feed = {"opml": ""}
+        item = {
+            "guid": "guid",
+            "title": "  Article Title ",
+            "link": "https://Example.com/article?fbclid=tracking&utm_source=rss",
+            "body": "",
+            "date": None,
+            "media": [],
+            "tags": [],
+        }
+        keys = gossipbot.item_keys(feed, item)
+
+        self.assertIn("url:https://example.com/article", keys)
+        self.assertTrue(any(key.startswith("hash:") for key in keys))
+
+    def test_changed_article_is_marked_updated_without_changing_base_format(self):
+        feed_id = gossipbot.add_feed(self.db, 1, "https://example.com/feed", "Test")
+        feed = self.db.execute("SELECT * FROM feeds WHERE id=?", (feed_id,)).fetchone()
+        item = {
+            "guid": "guid",
+            "title": "Article",
+            "link": "https://example.com/article",
+            "body": "Original",
+            "date": None,
+            "media": [],
+            "tags": [],
+            "updated": True,
+        }
+        gossipbot.remember_item(self.db, feed_id, item)
+        item["body"] = "Updated"
+        item["updated"] = gossipbot.item_is_updated(self.db, feed_id, item)
+
+        sx = FakeSimpleX()
+        feed = dict(feed)
+        feed["mode"] = "alert"
+        gossipbot.send_article(sx, self.db, feed, item)
+
+        self.assertTrue(item["updated"])
+        self.assertIn("**Name:** Test", sx.replies[0][1])
+        self.assertIn("**Date:** -", sx.replies[0][1])
+        self.assertIn("**Link:**", sx.replies[0][1])
+        self.assertIn("!2 Updated!", sx.replies[0][1])
+
+    def test_article_keys_expire_after_retention_window(self):
+        feed_id = gossipbot.add_feed(self.db, 1, "https://example.com/feed", "Test")
+        self.db.execute(
+            "INSERT INTO article_keys(feed, identifier, stored_at) VALUES(?, ?, ?)",
+            (feed_id, "expired", time.time() - (gossipbot.ARTICLE_KEY_RETENTION_DAYS + 1) * 86400),
+        )
+        self.db.execute(
+            "INSERT INTO article_keys(feed, identifier, stored_at) VALUES(?, ?, ?)",
+            (feed_id, "recent", time.time()),
+        )
+        self.db.commit()
+
+        gossipbot.prune_article_keys(self.db, feed_id)
+
+        keys = [
+            row["identifier"]
+            for row in self.db.execute(
+                "SELECT identifier FROM article_keys WHERE feed=?", (feed_id,)
+            ).fetchall()
+        ]
+        self.assertEqual(keys, ["recent"])
 
     def test_unsubscribe_all_preserves_global_keywords(self):
         first_id = gossipbot.add_feed(self.db, 1, "https://example.com/first", "First")
         second_id = gossipbot.add_feed(self.db, 1, "https://example.com/second", "Second")
         gossipbot.set_global_keyword_setting(self.db, 1, "WhitelistSetting", "pelda")
         gossipbot.set_global_keyword_setting(self.db, 1, "BlacklistSetting", "spam")
-        self.db.execute("INSERT INTO seen(feed, guid) VALUES(?, ?)", (first_id, "one"))
-        self.db.execute("INSERT INTO seen(feed, guid) VALUES(?, ?)", (second_id, "two"))
+        self.db.execute("INSERT INTO article_keys(feed, identifier) VALUES(?, ?)", (first_id, "one"))
+        self.db.execute("INSERT INTO article_keys(feed, identifier) VALUES(?, ?)", (second_id, "two"))
         self.db.commit()
 
         sx = FakeSimpleX()
         gossipbot.handle_command(sx, self.db, 1, "/unsub ALL")
 
         self.assertEqual(self.db.execute("SELECT * FROM feeds WHERE chat=1").fetchall(), [])
-        self.assertEqual(self.db.execute("SELECT * FROM seen").fetchall(), [])
+        self.assertEqual(self.db.execute("SELECT * FROM article_keys").fetchall(), [])
         self.assertEqual(
             gossipbot.global_keyword_settings(self.db, 1),
             {"WhitelistSetting": "pelda", "BlacklistSetting": "spam"},
@@ -248,8 +335,8 @@ class GossipBotTests(unittest.TestCase):
         other_feed = gossipbot.add_feed(self.db, 2, "https://example.com/other", "Other")
         gossipbot.set_global_keyword_setting(self.db, 1, "WhitelistSetting", "pelda")
         gossipbot.set_global_keyword_setting(self.db, 2, "BlacklistSetting", "spam")
-        self.db.execute("INSERT INTO seen(feed, guid) VALUES(?, ?)", (current_feed, "current"))
-        self.db.execute("INSERT INTO seen(feed, guid) VALUES(?, ?)", (other_feed, "other"))
+        self.db.execute("INSERT INTO article_keys(feed, identifier) VALUES(?, ?)", (current_feed, "current"))
+        self.db.execute("INSERT INTO article_keys(feed, identifier) VALUES(?, ?)", (other_feed, "other"))
         self.db.execute("INSERT INTO folders(chat, name) VALUES(?, ?)", (1, "Folder"))
         self.db.commit()
 
@@ -257,7 +344,7 @@ class GossipBotTests(unittest.TestCase):
         gossipbot.handle_command(sx, self.db, 1, "/clearall")
 
         self.assertEqual(self.db.execute("SELECT * FROM feeds WHERE chat=1").fetchall(), [])
-        self.assertEqual(self.db.execute("SELECT * FROM seen WHERE feed=?", (current_feed,)).fetchall(), [])
+        self.assertEqual(self.db.execute("SELECT * FROM article_keys WHERE feed=?", (current_feed,)).fetchall(), [])
         self.assertEqual(self.db.execute("SELECT * FROM folders WHERE chat=1").fetchall(), [])
         self.assertEqual(gossipbot.global_keyword_settings(self.db, 1), {})
         self.assertIsNotNone(
